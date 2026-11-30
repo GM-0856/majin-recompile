@@ -87,11 +87,12 @@ $form.Controls.Add($frameRate)
 $frameRate.Enabled=$has60
 $api=Add-Choice 'Graphics API' 385 @('Direct3D 12')
 $api.Enabled=$false
-$renderingPath=Add-Choice 'Rendering path' 425 @('Default','ROV Compatibility')
+$renderingKeys = @('Default','ROV','RTV')
+$renderingPath=Add-Choice 'Rendering path' 425 @('Default','ROV Compatibility','RTV Compatibility (test)')
 $renderTooltip=New-Object System.Windows.Forms.ToolTip
 $renderTooltip.SetToolTip($frameRate,'Optional 60 FPS candidate. Original keeps previous timing. VSync is independent; movies may remain 30 FPS. See FPS_60.md.')
 if(!$has60){$renderTooltip.SetToolTip($frameRate,'This native build uses Original mode. Open the separate 60 FPS candidate to test the new option.')}
-$renderTooltip.SetToolTip($renderingPath,'Try ROV if the image turns black. It may reduce performance. Each mode keeps its own shader cache.')
+$renderTooltip.SetToolTip($renderingPath,'If the image turns black in Default, try RTV Compatibility (test) or ROV Compatibility. Each mode keeps its own shader cache.')
 $inputMode=Add-Choice 'Input' 465 @('Controller','Keyboard + mouse (test)')
 $controlHelp=New-Object System.Windows.Forms.Button
 $controlHelp.Text='Controls / sensitivity'
@@ -232,7 +233,8 @@ if (Test-Path -LiteralPath $settingsPath) {
         if ($saved.VSync -is [bool]) { $sync.SelectedIndex=[int](-not $saved.VSync) }
         if ($saved.RenderScale -in @(1,2,3)) { $scale.SelectedIndex=[int]$saved.RenderScale-1 }
         if ($has60 -and $saved.FrameRateMode -eq '60') { $frameRate.SelectedIndex=1 }
-        if ($saved.RenderingPath -eq 'ROV') { $renderingPath.SelectedIndex=1 }
+        $pathIndex = [Array]::IndexOf($renderingKeys,[string]$saved.RenderingPath)
+        if ($pathIndex -ge 0) { $renderingPath.SelectedIndex=$pathIndex }
         if ($saved.PostEffect -eq 'fxaa') { $effect.SelectedIndex=1 }
         if ($saved.RecordPerformance -is [bool]) { $script:recordPerformance=$saved.RecordPerformance }
         if ($saved.IncludeHardware -is [bool]) { $script:includeHardware=$saved.IncludeHardware }
@@ -321,7 +323,7 @@ $play.Add_Click({
             VSync=($sync.SelectedIndex -eq 0); RenderScale=($scale.SelectedIndex+1);
             PostEffect=(@('none','fxaa')[$effect.SelectedIndex]);
             FrameRateMode=(@('Original','60')[$frameRate.SelectedIndex]);
-            RenderingPath=(@('Default','ROV')[$renderingPath.SelectedIndex]);
+            RenderingPath=$renderingKeys[$renderingPath.SelectedIndex];
             InputMode=(@('Controller','KeyboardMouse')[$inputMode.SelectedIndex]);
             MouseSensitivity=$script:mouseSensitivity;RecordPerformance=$script:recordPerformance;IncludeHardware=$script:includeHardware}
         $folder=Split-Path $settingsPath -Parent
@@ -341,7 +343,7 @@ if ($ValidateOnly) {
     Show-MajinDiagnosticsOptions -ValidateOnly
     if (!$form.BackgroundImage -or !$launcherIcon -or !$launcherLogo) {throw 'Packaged launcher background, logo or icon was not loaded.'}
     Write-Output 'Launcher background, transparent logo and custom icon loaded from relative asset paths.'
-    $expectedPath=if($saved -and $saved.RenderingPath -eq 'ROV'){1}else{0}
+    $expectedPath=switch ($saved.RenderingPath) { 'ROV' {1} 'RTV' {2} default {0} }
     if($renderingPath.SelectedIndex -ne $expectedPath){throw 'Saved rendering path was not restored.'}
     $expectedFrame=if($has60 -and $saved -and $saved.FrameRateMode -eq '60'){1}else{0}
     if($frameRate.SelectedIndex -ne $expectedFrame){throw 'Saved frame mode was not restored.'}
@@ -377,7 +379,9 @@ if ($ValidateOnly) {
     $frameRate.SelectedIndex=1
     $inputMode.SelectedIndex=1
     $renderingPath.SelectedIndex=1
-    if($renderingPath.SelectedItem -ne 'ROV Compatibility'){throw 'Rendering path selection failed.'}
+    if($renderingPath.SelectedItem -ne 'ROV Compatibility'){throw 'ROV selection failed.'}
+    $renderingPath.SelectedIndex=2
+    if($renderingPath.SelectedItem -ne 'RTV Compatibility (test)'){throw 'RTV selection failed.'}
     if($inputMode.SelectedItem -ne 'Keyboard + mouse (test)'){throw 'Input selection failed.'}
     if ($size.SelectedItem -ne '2560x1440' -or $scale.SelectedIndex -ne 1) { throw 'Selection validation failed.' }
     $bitmap=New-Object System.Drawing.Bitmap($form.Width,$form.Height)

@@ -17,22 +17,22 @@ This is the clean public source publication; the previous development history re
 
 ## Download and play
 
-Download [**v0.1.0-alpha.3 â€” Windows x64**](https://github.com/GM-0856/majin-recompile/releases/tag/v0.1.0-alpha.3). Choose **Majin-Recompile-v0.1.0-alpha.3-Windows-x64.zip** to play. Developers should also download the matching **Sources.zip**, which includes the patched SDK and pinned dependencies; GitHub's automatic source ZIP contains only this project.
+Download [**v0.1.0-alpha.4 â€” Windows x64**](https://github.com/GM-0856/majin-recompile/releases/tag/v0.1.0-alpha.4). Choose **Majin-Recompile-v0.1.0-alpha.4-Windows-x64.zip** to play. Developers should also download the matching **Sources.zip**, which includes the patched SDK and pinned dependencies; GitHub's automatic source ZIP contains only this project.
 
 1. Extract the entire Windows ZIP to a **short, writable folder on your local SSD**, such as `C:\Games\Majin`.
 2. Double-click **Majin FK Launcher.exe**. No manual terminal commands are needed; the Windows launcher currently uses PowerShell internally.
 3. Choose **Import ISO** for your own uncompressed supported Xbox 360 ISO, or **Browse** to extracted data containing `default.xex` and `finalizedXBox360`.
-4. Start with **1x Native (720p)**, **Original** frame rate and **Default** rendering. Use **ROV Compatibility** if Default loses the image, as observed on the tested Ryzen 5 5500U.
+4. Start with **1x Native (720p)**, **Original** frame rate and **Default** rendering. If the image disappears, try **RTV Compatibility (test)**, then **ROV Compatibility** if needed.
 5. Select **Controller** or **Keyboard + mouse (test)** and click **Play**. For the optional timing patch, select **60 FPS (test)**. **Esc** opens the quit confirmation; **Enter** opens the in-game pause menu in keyboard mode.
 
 If a Microsoft runtime DLL is missing, install the [Microsoft Visual C++ x64 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). Windows x64/D3D12 is the current release platform. Linux/Vulkan is planned.
 
-Alpha.3 refreshes the launcher background with the owner-supplied scenery-only image. The game, GPU and audio binaries are the same ones tested for Alpha.2.
+Alpha.4 adds **RTV Compatibility (test)** and uses the same native binaries as Alpha.3.
 
 ## Features and current limits
 
 - **Original / 60 FPS (test):** an opt-in 60-FPS cap and timing changes, with Original retained as the default. Prerecorded movies keep their original cadence. This is not frame interpolation or a universal 60-FPS guarantee.
-- **Default / ROV Compatibility:** separate rendering choices and persistent shader caches. ROV restored missing images on the tested 5500U; it can cost performance and is a compatibility option rather than a low-end performance preset.
+- **Default / ROV Compatibility / RTV Compatibility (test):** each mode has a separate persistent shader cache. ROV restored missing images on the tested Ryzen 5 5500U. The RTV option uses the SDK's CPU draw extent estimates, following the [Majistic Recomp investigation](https://github.com/kelvynzucco/majistic-recomp/blob/v0.1.5/patches/rexglue-0.10.0/d3d12-gpu-and-ui-optimizations.patch). The two flags restored the opening image in a forced-RTV A/B test on Arc B580. Follow-up testing in the optional 60 FPS mode loaded and rendered the Wana Mu’bi Fortress checkpoint at native 720p. The affected NVIDIA/AMD setups still need validation.
 - **Resolution and window options:** decorated window/fullscreen, Original/FXAA and selectable draw scaling. 1x is the 720p base; 2x/1440p remains experimental, with an unscaled-resolve caveat. Internal 1080p is unsupported and 4K is unvalidated. Window/output resolution is a separate setting.
 - **Controller and keyboard/mouse input:** an 8BitDo controller was play-tested; mappings and validation status are below. Xbox glyphs remain in-game.
 - **Local diagnostics:** FPS/frametime CSV recording, a window-title FPS counter and bounded diagnostic export. Extra hardware details are opt-in; nothing uploads automatically.
