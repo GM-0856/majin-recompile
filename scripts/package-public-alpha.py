@@ -68,7 +68,8 @@ Launcher background and icon are bundled; see assets/launcher/README.md.
    or Browse to extracted data containing default.xex and finalizedXBox360.
 4. Start with 1x Native (720p), Original anti-aliasing and Default rendering.
    On the tested Ryzen 5 5500U, use ROV Compatibility; windowed 1280x720 worked.
-   Intel Arc B580 worked with Default. ROV may reduce performance.
+   If Default loses the image, try RTV Compatibility (test). ROV is another
+   compatibility option and may reduce performance. See RELEASE_NOTES.md.
 5. Back up private\\runtime\\user before replacing or deleting this folder.
    Saves stay inside this copy of the app; they are not carried across ZIPs.
 

@@ -1,3 +1,15 @@
+# Majin Recompile v0.1.0-alpha.4
+
+Under **Rendering path**, choose **RTV Compatibility (test)** if Default loses the image. Default and ROV Compatibility remain available. Each path has a separate shader cache and shares the same save location within the installation.
+
+On Intel Arc B580, forced RTV lost the image after loading in two runs. Both runs with the two SDK draw-extent settings enabled displayed the title. A follow-up on the same GPU with a Sony TV ran for about 10 minutes over two sessions, loaded Wana Mu’bi Fortress, showed gameplay and combat during spot checks, and exited normally. At native 720p in the optional 60 FPS mode, the observed in-game portion of the second run averaged 59.3 FPS, with a 17.9 ms 95th-percentile frame interval. This includes idle time and movement. Menu-edge stretching and occasional frame-time spikes remain.
+
+The native binaries match Alpha.3. This Windows package requires the supported European/PAL disc revision. This update has yet to be tested on the GTX 1650, RTX 5060 Ti and RX 580 configurations reported by players. If the image disappears, compare Default and RTV Compatibility in the same scene, then export a ZIP from **Diagnostics & Privacy**. Hardware details are optional.
+
+Thanks to [Majistic Recomp](https://github.com/kelvynzucco/majistic-recomp/blob/v0.1.5/patches/rexglue-0.10.0/d3d12-gpu-and-ui-optimizations.patch) for identifying the draw-extent settings.
+
+---
+
 # Majin Recompile v0.1.0-alpha.3
 
 Public source publication: the independent repository at GM-0856/majin-recompile

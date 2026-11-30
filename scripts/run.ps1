@@ -3,7 +3,7 @@ param([ValidateSet('Debug','Release')][string]$Configuration = 'Debug',
       [bool]$Fullscreen = $true, [bool]$VSync = $true,
       [ValidateRange(1,3)][int]$RenderScale = 1,
       [ValidateSet('none','fxaa')][string]$PostEffect = 'none',
-      [ValidateSet('Default','ROV')][string]$RenderingPath = 'Default',
+      [ValidateSet('Default','ROV','RTV')][string]$RenderingPath = 'Default',
       [ValidateSet('Controller','KeyboardMouse')][string]$InputMode = 'Controller',
       [ValidateRange(0.01,10)][double]$MouseSensitivity = 1.0,
       [bool]$RecordPerformance = $true, [bool]$IncludeHardware = $false,
@@ -29,7 +29,11 @@ New-Item -ItemType Directory -Force -Path $sessionRoot | Out-Null
 $cacheKey='d3d12-'+$RenderingPath.ToLower()+'/'+$Configuration.ToLower()+'/scale-'+$RenderScale
 $cacheRoot=Join-Path $sessionRoot ('cache/'+$cacheKey)
 $metadataRoot=Join-Path $sessionRoot ('metadata/'+$cacheKey)
-$renderTarget=if($RenderingPath -eq 'ROV'){'rov'}else{''}
+$renderTarget=switch ($RenderingPath) {
+    'ROV' { 'rov' }
+    'RTV' { 'rtv' }
+    default { '' }
+}
 $allowInvalid=($RenderingPath -eq 'ROV').ToString().ToLowerInvariant()
 $logPath = Join-Path $projectRoot ('reports/runtime-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.log')
 Write-Output "Runtime log: $logPath"
@@ -42,6 +46,11 @@ $launchArgs = @('--gpu_plugin','xenos','--game_data_root',$game,
     "--vsync=$($VSync.ToString().ToLowerInvariant())",
     "--resolution_scale=$RenderScale", "--swap_post_effect=$PostEffect",
     "--render_target_path_d3d12=$renderTarget", "--gpu_allow_invalid_fetch_constants=$allowInvalid")
+# RTV Compatibility enables the SDK's CPU estimate for the area of unclipped draws.
+if ($RenderingPath -eq 'RTV') {
+    $launchArgs += '--execute_unclipped_draw_vs_on_cpu=true',
+                   '--execute_unclipped_draw_vs_on_cpu_with_scissor=true'
+}
 # Explicitly disable MnK in controller mode, even if a runtime config enables it.
 $mnk = ($InputMode -eq 'KeyboardMouse').ToString().ToLowerInvariant()
 $launchArgs += @("--mnk_mode=$mnk", "--mnk_mouse=$mnk")

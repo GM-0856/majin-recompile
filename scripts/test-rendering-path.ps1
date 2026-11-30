@@ -12,11 +12,27 @@ function Arg($list,$key){$i=[Array]::IndexOf($list,$key);Assert ($i -ge 0) "Miss
 $default=@(& $runner -Configuration Release -GameDataRoot $GameDataRoot -Preview)
 $rov=@(& $runner -Configuration Release -GameDataRoot $GameDataRoot -RenderingPath ROV -Preview)
 $repeat=@(& $runner -Configuration Release -GameDataRoot $GameDataRoot -RenderingPath ROV -Preview)
+$rtv=@(& $runner -Configuration Release -GameDataRoot $GameDataRoot -RenderingPath RTV -Preview)
+$rtvRepeat=@(& $runner -Configuration Release -GameDataRoot $GameDataRoot -RenderingPath RTV -Preview)
 $scaled=@(& $runner -Configuration Release -GameDataRoot $GameDataRoot -RenderingPath ROV -RenderScale 2 -Preview)
 Assert ($default -contains '--render_target_path_d3d12=') 'Default did not restore automatic backend selection'
 Assert ($rov -contains '--render_target_path_d3d12=rov') 'ROV not forwarded'
 Assert ($default -contains '--gpu_allow_invalid_fetch_constants=false') 'Default texture setting incorrect'
 Assert ($rov -contains '--gpu_allow_invalid_fetch_constants=true') 'ROV texture compatibility not forwarded'
+Assert ($rtv -contains '--render_target_path_d3d12=rtv') 'RTV not forwarded'
+Assert ($rtv -contains '--gpu_allow_invalid_fetch_constants=false') 'RTV enabled the ROV texture workaround'
+foreach ($flag in @('--execute_unclipped_draw_vs_on_cpu=true','--execute_unclipped_draw_vs_on_cpu_with_scissor=true')) {
+    Assert ($rtv -contains $flag) "RTV is missing $flag"
+    Assert ($default -notcontains $flag -and $rov -notcontains $flag) "$flag leaked into another mode"
+}
+$rtvCache=Arg $rtv '--cache_root'
+Assert ($rtvCache -eq (Arg $rtvRepeat '--cache_root')) 'Repeated RTV launch selected a different cache'
+foreach ($other in @('Default','ROV')) {
+    $otherArgs=if($other -eq 'Default'){$default}else{$rov}
+    Assert ($rtvCache -ne (Arg $otherArgs '--cache_root')) "RTV shares a cache with $other"
+    Assert ((Arg $rtv '--metadata_root') -ne (Arg $otherArgs '--metadata_root')) "RTV shares metadata with $other"
+    Assert ((Arg $rtv '--user_data_root') -eq (Arg $otherArgs '--user_data_root')) "RTV changed the save path from $other"
+}
 $cache=Arg $rov '--cache_root'
 Assert ($cache -eq (Arg $repeat '--cache_root')) 'Repeated launch selected a different cache'
 Assert ($cache -ne (Arg $default '--cache_root')) 'Rendering modes share a cache'
@@ -33,5 +49,5 @@ Assert ((Get-FileHash $sentinel).Hash -eq $before) 'Launch changed existing cach
 $record=Get-ChildItem (Join-Path $fixture 'reports') -Filter '*.settings.json' | Select-Object -First 1
 $settings=Get-Content $record.FullName -Raw | ConvertFrom-Json
 Assert ($settings.RenderingPath -eq 'ROV' -and $settings.CacheFilesBefore -eq 1) 'Diagnostic settings missing cache reuse evidence'
-Write-Output 'PASS: Default/ROV flags, persistent isolated caches, scale separation, unchanged save root, cache preservation and diagnostic settings. Process startup mocked; no game launched.'
+Write-Output 'PASS: Default/ROV/RTV flags, persistent isolated caches, scale separation, unchanged save root, cache preservation and diagnostic settings. Process startup mocked; no game launched.'
 Write-Output "Test artifacts: $fixture"
