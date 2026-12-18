@@ -65,15 +65,14 @@ if(!$SkipWindowsEvents){
   }
  } catch {$notes.Add('Windows failure events unavailable or no matching records: '+$_.Exception.GetType().Name)}
 }
-$binaries=@()
-foreach($package in $packages | Select-Object -Unique){
- foreach($configuration in @('release','debug')){
-  $build=Join-Path $package ('prototype/out/build/win-amd64-'+$configuration)
-  if(Test-Path -LiteralPath $build){foreach($binary in Get-ChildItem -LiteralPath $build -File | Where-Object Name -Match '^(majin\.exe|rexruntime[d]?\.dll|rexgpu-xenos[d]?\.dll)$'){
-   $binaries+=@{Package=Protect-Text $package;Name=$binary.Name;SHA256=(Get-FileHash -LiteralPath $binary.FullName -Algorithm SHA256).Hash}
-  }}
- }
-}
+$binaries=@(
+    foreach($package in $packages | Select-Object -Unique){
+        foreach($binary in Get-MajinDiagnosticBinaries $package){
+            $binary.Package=Protect-Text $package
+            $binary
+        }
+    }
+)
 $hardware=$null
 if($allowHardware){try{$hardware=Get-MajinHardwareSummary}catch{$notes.Add('Hardware query unavailable.')}}
 if(!$logCount){$notes.Add('NO GAME LOGS FOUND. Run the game from the notebook copy that fails, then run this collector again.')}

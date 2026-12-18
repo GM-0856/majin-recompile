@@ -29,6 +29,22 @@ function Initialize-MajinPerformanceTools {
     if(-not ('Majin.Diagnostics.Frames' -as [type])) {Add-Type -Path (Join-Path $PSScriptRoot 'performance-metrics.cs')}
 }
 
+function Get-MajinDiagnosticBinaries([string]$Root) {
+    foreach ($edition in 'PAL','USA') {
+        $prototype=if ($edition -eq 'PAL') { 'prototype' } else { 'prototype-usa' }
+        foreach ($configuration in 'release','debug') {
+            $build=Join-Path $Root "$prototype/out/build/win-amd64-$configuration"
+            if (!(Test-Path -LiteralPath $build -PathType Container)) { continue }
+            foreach ($binary in Get-ChildItem -LiteralPath $build -File | Where-Object Name -Match '^(majin\.exe|rexruntime[d]?\.dll|rexgpu-xenos[d]?\.dll)$') {
+                @{
+                    Name=$binary.Name;Edition=$edition;Configuration=$configuration
+                    SHA256=(Get-FileHash -LiteralPath $binary.FullName -Algorithm SHA256).Hash
+                }
+            }
+        }
+    }
+}
+
 function Get-MajinWarningSummary([string]$LogPath) {
     $summary=[ordered]@{WarningRecords=0L;ErrorRecords=0L;CriticalRecords=0L;FatalRecords=0L;TextureSamples=0L;TextureOccurrences=$null;TextureSuppressed=$null;XmaRecoveryEvents=0L;UnscaledResolveWarning=$false;ActiveGPU=$null;CaptureLimitReached=$false;ScanTruncated=$false}
     if(!(Test-Path -LiteralPath $LogPath)){return $summary}
@@ -107,7 +123,7 @@ function Copy-MajinDiagnosticArtifact([IO.FileInfo]$File,[string]$Destination,[s
     if($File.Name.EndsWith('.log.settings.json')){
         # Export only diagnostic settings, never arbitrary game/cache paths.
         $raw=$text | ConvertFrom-Json;$safe=[ordered]@{}
-        foreach($key in @('FrameRateMode','Configuration','RenderingPath','RenderScale','CacheFilesBefore','WindowSize','Fullscreen','VSync','PostEffect','InputMode','MouseSensitivity','RecordPerformance','IncludeHardware')){
+        foreach($key in @('FrameRateMode','Configuration','DiscEdition','RenderingPath','RenderScale','Upscaler','CacheFilesBefore','WindowSize','Fullscreen','VSync','PostEffect','InputMode','MouseSensitivity','RecordPerformance','IncludeHardware')){
             if($raw.PSObject.Properties.Name -contains $key){$safe[$key]=$raw.$key}
         }
         $text=$safe | ConvertTo-Json -Depth 4

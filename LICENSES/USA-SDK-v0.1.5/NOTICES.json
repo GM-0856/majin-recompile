@@ -1,0 +1,31 @@
+{
+  "Release": "https://github.com/kelvynzucco/majistic-recomp/releases/tag/v0.1.5",
+  "ReleaseSHA256": "B69F2CE7E76ECD6D71E7899DD19E230D2BE63658AADD6627B6198B74094036F5",
+  "Notices": [
+    {
+      "Path": "LICENSES/USA-SDK-v0.1.5/ReIGlue.txt",
+      "ReleasePath": "LICENSES/ReIGlue.txt",
+      "SHA256": "B60B02A319D083E6B0A4FCCAF3F67E5C4AF2174C88DE4B7CFBAD24352EB6C1F9"
+    },
+    {
+      "Path": "LICENSES/USA-SDK-v0.1.5/FFmpeg-LICENSE.txt",
+      "ReleasePath": "LICENSES/dependencies/FFmpeg/LICENSE.txt",
+      "SHA256": "CB48BF09A11F5FB576CDDB0431C8F5ED0A60157A9EC942ADFFC13907CBE083F2"
+    },
+    {
+      "Path": "LICENSES/USA-SDK-v0.1.5/AMD-FidelityFX-FSR3.txt",
+      "ReleasePath": "tools/sdk/win-amd64/share/licenses/amd-fidelityfx-fsr3/LICENSE.txt",
+      "SHA256": "82CF74FC23885107C7F69249AC3F1DAC55898FF68320EB2C753984CAE6B2D78A"
+    },
+    {
+      "Path": "LICENSES/USA-SDK-v0.1.5/NVIDIA-RTX-SDK.txt",
+      "ReleasePath": "tools/sdk/win-amd64/share/licenses/nvidia-dlss/LICENSE.txt",
+      "SHA256": "D4216E39EBEF5F9B50A6712EBB37BEEB5379862A67733A9999C651F21592AAF0"
+    },
+    {
+      "Path": "LICENSES/USA-SDK-v0.1.5/SMAA.txt",
+      "ReleasePath": "tools/sdk/win-amd64/share/licenses/smaa/LICENSE.txt",
+      "SHA256": "2B848B67BA50AC40B53E11CF1CCDAEE2A190CA83B4652CBA695A5F1CE81F52AE"
+    }
+  ]
+}

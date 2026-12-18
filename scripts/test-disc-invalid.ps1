@@ -1,5 +1,7 @@
+param([string]$GameDataRoot)
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'disc-import.ps1')
+if (!$GameDataRoot) { $GameDataRoot=Get-MajinGameDataPath }
 function Assert-Rejected([byte[]]$Bytes) {
     $path=Join-Path $env:TEMP ('majin-disc-'+[Guid]::NewGuid().ToString('N')+'.iso')
     try {
@@ -28,7 +30,7 @@ foreach($name in @('../escape','C:escape','CON','folder\escape','trailing.','NUL
 Assert-Rejected (New-Fixture 'default.xex' 999999)
 Assert-Rejected (New-Fixture 'default.xex' 35 4 65535)
 Assert-Rejected (New-Object byte[] 12)
-$xex=[IO.File]::ReadAllBytes((Join-Path (Split-Path $PSScriptRoot -Parent) 'private/game-data/default.xex'))
+$xex=[IO.File]::ReadAllBytes((Join-Path $GameDataRoot 'default.xex'))
 $security=([int]$xex[16]*16777216)+([int]$xex[17]*65536)+([int]$xex[18]*256)+$xex[19]
 foreach($case in @(@(0,0,0,255,'Americas'),@(0,0,1,0,'Japan'),@(0,255,0,0,'PAL'),@(255,255,255,255,'Region-free'))) {
     for($i=0;$i -lt 4;$i++){$xex[$security+0x178+$i]=[byte]$case[$i]}

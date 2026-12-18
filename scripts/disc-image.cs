@@ -7,7 +7,7 @@ using System.Security.Cryptography;
 
 namespace MajinDisc {
  public sealed class Info {
-  public string TitleId, MediaId, Version, RegionMask, Regions, Sha256;
+  public string TitleId, MediaId, Version, RegionMask, Regions, Sha256, Edition;
   public bool Supported;
   public long Bytes;
   public int Files;
@@ -21,7 +21,13 @@ namespace MajinDisc {
   HashSet<long> directories = new HashSet<long>();
   long directoryBytes;
   public Info Details { get; private set; }
-  const string Expected = "660CAE389F0A45100739F935472437D282B2568FCFC2C60FC5A9B2B7B48CE1EC";
+  const string PalHash = "660CAE389F0A45100739F935472437D282B2568FCFC2C60FC5A9B2B7B48CE1EC";
+  const string UsaHash = "291F89E26C83B48E0211AFDCB577A6AEBF4D2479DAC50055AD48C86856BA4C2C";
+  public static string EditionForHash(string hash) {
+   if(String.Equals(hash,PalHash,StringComparison.OrdinalIgnoreCase)) return "PAL";
+   if(String.Equals(hash,UsaHash,StringComparison.OrdinalIgnoreCase)) return "USA";
+   return null;
+  }
   public Image(string path) {
    try {
     stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -101,7 +107,9 @@ namespace MajinDisc {
    if((region&0xFE00)!=0) regions.Add("Other NTSC-J territories");
    if((region&0xFF0000)!=0) regions.Add("PAL territories");
    if((region&0xFF000000)!=0 && region!=uint.MaxValue) regions.Add("Other region bits");
-   return new Info {TitleId=Big(data,execution+12).ToString("X8"),MediaId=Big(data,execution).ToString("X8"),Version=String.Format("{0}.{1}.{2}.{3}",version>>28,(version>>24)&15,(version>>8)&65535,version&255),RegionMask=region.ToString("X8"),Regions=region==uint.MaxValue?"Region-free":(regions.Count==0?"Unspecified":String.Join(", ",regions.ToArray())),Sha256=hash,Supported=hash==Expected && Big(data,execution+12)==0x4E4D0816};
+   uint title=Big(data,execution+12);
+   string edition=title==0x4E4D0816?EditionForHash(hash):null;
+   return new Info {TitleId=title.ToString("X8"),MediaId=Big(data,execution).ToString("X8"),Version=String.Format("{0}.{1}.{2}.{3}",version>>28,(version>>24)&15,(version>>8)&65535,version&255),RegionMask=region.ToString("X8"),Regions=region==uint.MaxValue?"Region-free":(regions.Count==0?"Unspecified":String.Join(", ",regions.ToArray())),Sha256=hash,Edition=edition,Supported=edition!=null};
   }
   // Import only into a new directory; incomplete imports are never selected.
   public void Extract(string destination,Action<int> progress) {

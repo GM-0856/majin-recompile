@@ -1,3 +1,33 @@
+# Majin Recompile v0.1.0-alpha.5
+
+This community alpha brings the North American USA revision and the European PAL revision together in one Windows x64 launcher.
+
+## Highlights
+
+- PAL and USA disc import with automatic edition detection. The supported revisions are PAL Media ID `67BD87EF`, version `0.0.0.3`, and USA Media ID `76FDB642`, version `0.0.0.2`.
+- Experimental AMD FSR 3.1 and Intel XeSS-SR temporal upscaling at 1080p and 1440p output, available for both editions. Upscaling selects 720p internal resolution and RTV Compatibility.
+- Press F11 to access in-game settings, including switching between FSR, XeSS and Off during compatible gameplay without restarting.
+- Optional 60 FPS mode retained in both editions. Windowed mode displays an FPS counter in the title bar.
+- Nine launcher and F11 interface languages, with separate game-language selection. PAL offers eight game languages, including fully voiced Portuguese (Portugal). USA offers English, Spanish and French.
+- Improved tutorial panel composition, with the USA tutorial fix validated with FSR, XeSS and upscaling disabled.
+- Existing SDL gamepad support, keyboard/mouse controls and optional local performance diagnostics.
+
+## Getting started
+
+1. Extract the complete Windows x64 ZIP into a writable folder on an SSD.
+2. Open **Majin FK Launcher.exe** and choose **Import ISO** to supply your own supported Xbox 360 disc image. Use **Browse** if you already have extracted game data.
+3. Choose your settings and press **Play**. Start with Original frame rate if your hardware struggles to sustain the experimental 60 FPS mode.
+
+For existing saves, copy the appropriate `private/runtime/user` (PAL) or `private/runtime/usa/user` (USA) folder from the old installation into the new one. Keep a backup. The two editions use separate save and cache locations. Cross-edition save compatibility is unverified.
+
+Both editions and their upscalers were tested by the owner on Intel Arc B580. Performance depends on scene, hardware and driver. Some menus and cutscenes temporarily use the regular presentation path, and occasional shader-compilation stutter remains possible. Full campaign and broader AMD/NVIDIA validation remain pending. Linux/Vulkan and DLC support remain future work.
+
+Thanks to Kelvyn Zucco and [Majistic Recomp v0.1.5](https://github.com/kelvynzucco/majistic-recomp/releases/tag/v0.1.5), ReXGlue, ReIGlue, Xenia, and their contributors. Majin Recompile is developed by GM-0856 with extensive OpenAI Codex assistance and community feedback.
+
+The launcher requires your own legally acquired game data. See the project license, third-party notices and source availability information in the source archive.
+
+---
+
 # Majin Recompile v0.1.0-alpha.4
 
 Under **Rendering path**, choose **RTV Compatibility (test)** if Default loses the image. Default and ROV Compatibility remain available. Each path has a separate shader cache and shares the same save location within the installation.

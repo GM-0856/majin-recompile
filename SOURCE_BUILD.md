@@ -1,5 +1,7 @@
 # Alpha source and rebuild materials
 
+For Alpha 5, use the source availability statement in [ALPHA5_SOURCE_STATUS.md](ALPHA5_SOURCE_STATUS.md). PAL uses the ReXGlue base and dependency workflow described below with the added language-selection patch. The temporal renderer build inputs are in `Renderer/`. The original USA SDK `0.10.1.253-dev.g33d0412` is still missing a verified complete corresponding-source snapshot. The available-source archive records this limitation and the public Majistic application revision.
+
 The independent public snapshot maps the unchanged compiled project inputs to its
 new Git revision. BUILD-EVIDENCE.json retains OriginalBuildGameSourceRevision and
 the byte-for-byte comparison in PublicSourceSnapshot; GameSourceRevision identifies

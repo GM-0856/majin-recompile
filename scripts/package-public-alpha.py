@@ -28,7 +28,7 @@ def main():
     parent.mkdir(parents=True,exist_ok=True)
     destination=parent/'Majin-Recompile'
     destination.mkdir()
-    names=['LICENSE','COPYRIGHT.md','VERSION','PUBLICATION.md','README.md','RELEASE_NOTES.md','KEYBOARD_MOUSE.md','CONTROLLERS.md','ISO_IMPORT.md','THIRD_PARTY.md','SDK_DISTRIBUTION.md','SECURITY.md','SECURITY_AUDIT.md','CANDIDATE_VALIDATION.md','DEPENDENCIES.lock.json','CONTRIBUTING.md','ROADMAP.md','AI_USAGE.md','SOURCE_BUILD.md','PLAYTEST_VALIDATION.md','PRIVACY.md','LICENSES/ReXGlue.txt','scripts/launcher.ps1','scripts/run.ps1','scripts/frame-rate.ps1','scripts/game-data.ps1','scripts/disc-import.ps1','scripts/disc-image.cs','scripts/set-game-data.ps1','scripts/collect-diagnostics-assisted.ps1','scripts/collect-diagnostics.ps1','scripts/diagnostics-common.ps1','scripts/performance-metrics.cs','PERFORMANCE_DIAGNOSTICS.md','FPS_60.md']
+    names=['LICENSE','COPYRIGHT.md','VERSION','PUBLICATION.md','README.md','RELEASE_NOTES.md','KEYBOARD_MOUSE.md','CONTROLLERS.md','ISO_IMPORT.md','THIRD_PARTY.md','SDK_DISTRIBUTION.md','SECURITY.md','SECURITY_AUDIT.md','CANDIDATE_VALIDATION.md','DEPENDENCIES.lock.json','CONTRIBUTING.md','ROADMAP.md','AI_USAGE.md','SOURCE_BUILD.md','PLAYTEST_VALIDATION.md','PRIVACY.md','LICENSES/ReXGlue.txt','scripts/launcher.ps1','scripts/launcher-languages.json','scripts/game-language.ps1','scripts/run.ps1','scripts/in-game-menu.cs','scripts/frame-rate.ps1','scripts/game-data.ps1','scripts/disc-import.ps1','scripts/disc-image.cs','scripts/set-game-data.ps1','scripts/collect-diagnostics-assisted.ps1','scripts/collect-diagnostics.ps1','scripts/diagnostics-common.ps1','scripts/performance-metrics.cs','PERFORMANCE_DIAGNOSTICS.md','FPS_60.md']
     visuals=json.loads((root/'assets/launcher/ASSETS.json').read_text())
     for visual in visuals['Files']:
         if sha(root/visual['Path'])!=visual['SHA256']:raise RuntimeError('Launcher asset fingerprint mismatch')
@@ -48,6 +48,13 @@ def main():
         if sha(path)!=record['Binaries'][name].upper():raise RuntimeError('Binary fingerprint mismatch: '+name)
         target=destination/'prototype/out/build/win-amd64-release'/name
         target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(path,target)
+    language_marker = args.BinaryInputDirectory / 'game-language.json'
+    if language_marker.is_file():
+        language = json.loads(language_marker.read_text(encoding='utf-8-sig'))
+        if (language.get('Schema') != 1 or language.get('Edition') != 'PAL'
+                or language.get('Sha256', '').upper() != record['Binaries']['rexruntime.dll'].upper()):
+            raise RuntimeError('PAL game language manifest does not match the packaged runtime')
+        shutil.copy2(language_marker, destination / 'prototype/out/build/win-amd64-release/game-language.json')
     shutil.copy2(args.BuildRecord,destination/'BUILD-EVIDENCE.json')
     if record.get('PrivacyPostprocessing'):
         shutil.copy2(args.BinaryInputDirectory/'BINARY-PRIVACY.json',destination/'BINARY-PRIVACY.json')

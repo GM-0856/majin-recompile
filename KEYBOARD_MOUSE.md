@@ -21,7 +21,10 @@ The SDK translates keyboard/mouse input into the game's controller state. This i
 | V / middle mouse | Left / right stick click |
 | Enter | Start / pause menu |
 | Tab | Back / map |
-| Escape | Existing quit confirmation |
+| F11 | Open or close the Majin Recompile settings panel when launched with Play |
+| Escape | Quit confirmation in PAL. Opens the menu in the Majistic USA build. |
+
+The F11 panel applies saved graphics and control changes on the next **Play**.
 
 Actions remain context-dependent. Shift and E both send the game's B button: Shift is the convenient running binding, while E remains available for interaction and going back. This does not separate the game's contextual B actions; E can still dash and Shift can interact or go back depending on context. For example, the game's X+A combination maps to left mouse + Space. Keyboard movement is digital.
 

@@ -1,11 +1,48 @@
-param([switch]$ValidateOnly, [ValidateSet('Debug','Release')][string]$Configuration='Release')
+param([switch]$ValidateOnly, [switch]$ValidateLaunch,
+      [string]$ValidationLanguage,
+      [string[]]$ValidationGameDataPaths,
+      [ValidateSet('Debug','Release')][string]$Configuration='Release')
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force -Path (Join-Path (Split-Path $PSScriptRoot -Parent) 'reports') | Out-Null
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $settingsPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'private/launcher.json'
+$languagePath = Join-Path (Split-Path $settingsPath -Parent) 'launcher-language.json'
+$languages = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'launcher-languages.json') -Encoding UTF8 -Raw | ConvertFrom-Json
+$languageKeys = @($languages.displayNames.PSObject.Properties.Name)
+$script:language = 'en'
+if (Test-Path -LiteralPath $languagePath -PathType Leaf) {
+    try {
+        $storedLanguage = Get-Content -LiteralPath $languagePath -Encoding UTF8 -Raw | ConvertFrom-Json
+        if ($storedLanguage -in $languageKeys) { $script:language = $storedLanguage }
+    } catch { Write-Warning 'Unable to read the launcher language preference.' }
+}
+if ($ValidateOnly -and $ValidationLanguage) {
+    if ($ValidationLanguage -cnotin $languageKeys) { throw 'Unknown launcher language for validation.' }
+    $script:language = $ValidationLanguage
+}
+$localizedLabels = [Collections.Generic.List[object]]::new()
+$localizedChoices = [Collections.Generic.List[object]]::new()
+$script:refreshingLanguage = $false
+function Phrase([string]$text) {
+    $table = $languages.PSObject.Properties[$script:language]
+    if ($table) {
+        $translation = $table.Value.PSObject.Properties[$text]
+        if ($translation) { return [string]$translation.Value }
+    }
+    return $text
+}
+function Set-LocalizedLabel($control,[string]$text) {
+    $control.Text = Phrase $text
+    $localizedLabels.Add(@{Control=$control;Text=$text})
+}
+function Set-LocalizedChoices($control,[string[]]$items) {
+    $control.Items.AddRange([object[]]@($items | ForEach-Object {Phrase $_}))
+    $localizedChoices.Add(@{Control=$control;Items=$items})
+}
 . (Join-Path $PSScriptRoot 'frame-rate.ps1')
+. (Join-Path $PSScriptRoot 'game-language.ps1')
 $nativePath=Join-Path (Split-Path $PSScriptRoot -Parent) ('prototype/out/build/win-amd64-'+$Configuration.ToLower()+'/majin.exe')
 $has60=Test-Majin60Binary -Path $nativePath
 $form = New-Object System.Windows.Forms.Form
@@ -41,17 +78,20 @@ $paintBackground={
     try {$eventArgs.Graphics.FillRectangle($shade,$rect)} finally {$shade.Dispose()}
 }
 $form.Add_Paint($paintBackground)
-function Add-Label($text,$y,$width=385) {
+function Add-Label($text,$y,$width=385,$x=32,$parent=$form) {
     $label = New-Object System.Windows.Forms.Label
-    $label.BackColor=[System.Drawing.Color]::Transparent; $label.Text=$text; $label.SetBounds(32,$y,$width,28); $form.Controls.Add($label)
+    Set-LocalizedLabel $label $text
+    $label.BackColor=[System.Drawing.Color]::Transparent; $label.SetBounds($x,$y,$width,28); $parent.Controls.Add($label)
 }
-function Add-Choice($title,$y,$items) {
-    Add-Label $title $y 150
+function Add-Choice($title,$y,$items,$x=32,$parent=$form,$labelWidth=150,$choiceWidth=230,[switch]$LiteralItems) {
+    Add-Label $title $y $labelWidth $x $parent
     $box=New-Object System.Windows.Forms.ComboBox
-    $box.DropDownStyle='DropDownList'; $box.SetBounds(187,$y,230,28)
+    $box.DropDownStyle='DropDownList'; $box.SetBounds(($x+$labelWidth+5),$y,$choiceWidth,28)
     $box.BackColor=[System.Drawing.Color]::FromArgb(38,49,46); $box.ForeColor=$form.ForeColor; $box.FlatStyle='Flat'
-    $box.Items.AddRange([object[]]$items); $box.SelectedIndex=0
-    $form.Controls.Add($box); $box.BringToFront(); return $box
+    if ($LiteralItems) { $box.Items.AddRange([object[]]$items) }
+    else { Set-LocalizedChoices $box $items }
+    $box.SelectedIndex=0
+    $parent.Controls.Add($box); $box.BringToFront(); return $box
 }
 $heading = New-Object System.Windows.Forms.Label
 $heading.BackColor=[System.Drawing.Color]::Transparent
@@ -73,90 +113,161 @@ $heading.Add_Paint({
 $form.Controls.Add($heading)
 
 Add-Label 'DISPLAY SETTINGS' 145
+$languagePanel=New-Object System.Windows.Forms.Panel
+$languagePanel.SetBounds(444,175,456,120)
+$languagePanel.BackColor=[System.Drawing.Color]::FromArgb(21,32,29)
+$languagePanel.ForeColor=$form.ForeColor
+$form.Controls.Add($languagePanel)
+$languageChoice=Add-Choice 'Launcher language' 12 @($languages.displayNames.PSObject.Properties.Value) 12 $languagePanel 152 266 -LiteralItems
+$languageChoice.SelectedIndex=[Array]::IndexOf($languageKeys,$script:language)
+$gameLanguageChoice=Add-Choice 'Game language' 49 @('Follow launcher language') 12 $languagePanel 152 266
+$gameLanguageInfo=New-Object System.Windows.Forms.Label
+$gameLanguageInfo.SetBounds(12,86,426,24)
+$gameLanguageInfo.BackColor=[System.Drawing.Color]::Transparent
+$languagePanel.Controls.Add($gameLanguageInfo)
 $size=Add-Choice 'Window size' 185 @('1280x720','1920x1080','2560x1440','3840x2160')
 $mode=Add-Choice 'Display mode' 225 @('Fullscreen','Windowed')
 $scale=Add-Choice 'Render scale' 265 @('1x - Native (720p)','2x - 1440p (experimental)','3x - 2160p (experimental)')
 $effect=Add-Choice 'Anti-aliasing' 305 @('Original','FXAA')
 $sync=Add-Choice 'VSync / FPS' 345 @('On','Off')
-$sync.Width=82
+$sync.Width=112
 $frameRate=New-Object System.Windows.Forms.ComboBox
-$frameRate.DropDownStyle='DropDownList';$frameRate.SetBounds(277,345,140,28)
+$frameRate.DropDownStyle='DropDownList';$frameRate.SetBounds(307,345,128,28)
 $frameRate.BackColor=$sync.BackColor;$frameRate.ForeColor=$sync.ForeColor;$frameRate.FlatStyle='Flat'
-$frameRate.Items.AddRange([object[]]@('Original','60 FPS (test)'));$frameRate.SelectedIndex=0
+Set-LocalizedChoices $frameRate @('Original','60 FPS (test)')
+$frameRate.SelectedIndex=0
 $form.Controls.Add($frameRate)
 $frameRate.Enabled=$has60
-$api=Add-Choice 'Graphics API' 385 @('Direct3D 12')
-$api.Enabled=$false
+$upscalerKeys=@('Off','FSR31','XeSS')
+$upscaler=Add-Choice 'Upscaling' 385 @('Off','FSR 3.1 (test)','XeSS-SR (test)')
+$hasUpscaler=$false
+foreach ($prototype in 'prototype','prototype-usa') {
+    $marker=Join-Path (Split-Path $PSScriptRoot -Parent) "$prototype/out/build/win-amd64-$($Configuration.ToLowerInvariant())/scene-upscaling.json"
+    if (Test-Path -LiteralPath $marker -PathType Leaf) { $hasUpscaler=$true; break }
+}
+$upscaler.Enabled=$hasUpscaler
 $renderingKeys = @('Default','ROV','RTV')
 $renderingPath=Add-Choice 'Rendering path' 425 @('Default','ROV Compatibility','RTV Compatibility (test)')
 $renderTooltip=New-Object System.Windows.Forms.ToolTip
-$renderTooltip.SetToolTip($frameRate,'Optional 60 FPS candidate. Original keeps previous timing. VSync is independent; movies may remain 30 FPS. See FPS_60.md.')
-if(!$has60){$renderTooltip.SetToolTip($frameRate,'This native build uses Original mode. Open the separate 60 FPS candidate to test the new option.')}
-$renderTooltip.SetToolTip($renderingPath,'If the image turns black in Default, try RTV Compatibility (test) or ROV Compatibility. Each mode keeps its own shader cache.')
+$frameRateHelp=if ($has60) { 'Experimental 60 FPS mode. VSync is independent. See FPS_60.md.' } else {
+    'This build only supports the original frame rate.'
+}
+$upscalingHelp='Temporal upscaling uses Direct3D 12, 1x internal rendering and RTV. Select a 1080p or 1440p window size.'
+if (!$hasUpscaler) { $upscalingHelp='This installation does not include the temporal upscaling test build.' }
+function Update-LauncherTooltips {
+    $renderTooltip.SetToolTip($frameRate,(Phrase $frameRateHelp))
+    $renderTooltip.SetToolTip($renderingPath,(Phrase 'If the screen turns black, try RTV or ROV Compatibility.'))
+    $renderTooltip.SetToolTip($upscaler,(Phrase $upscalingHelp))
+}
+Update-LauncherTooltips
 $inputMode=Add-Choice 'Input' 465 @('Controller','Keyboard + mouse (test)')
 $controlHelp=New-Object System.Windows.Forms.Button
-$controlHelp.Text='Controls / sensitivity'
+Set-LocalizedLabel $controlHelp 'Controls / sensitivity'
 $controlHelp.SetBounds(187,497,230,28)
 $controlHelp.FlatStyle='Flat'
 $controlHelp.BackColor=[System.Drawing.Color]::FromArgb(38,49,46)
 $form.Controls.Add($controlHelp)
 $script:mouseSensitivity=1.0
-$controlHelp.Add_Click({
+$rows=@(
+    @('WASD','Move (left stick)'),
+    @('Mouse / IJKL','Camera (right stick)'),
+    @('Space','Jump / confirm (A)'),
+    @('Hold Shift','Run / dash (B)'),
+    @('E','Interact / back (B)'),
+    @('Left mouse','Attack (X)'),
+    @('R','Roll (Y)'),
+    @('Hold Q','Crouch (LT)'),
+    @('Right mouse','Command Majin (RT)'),
+    @('F / C','Throw mode (LB) / ability (RB)'),
+    @('Arrow keys','D-pad'),
+    @('V / Middle mouse','Stick clicks (LS / RS)'),
+    @('Enter / Tab','Pause menu / map'),
+    @('F11','In-game settings'),
+    @('Esc','Exit prompt / runtime menu')
+)
+
+function Show-MajinControls([switch]$ValidateOnly) {
     $dialog=New-Object System.Windows.Forms.Form
-    $dialog.Text='Keyboard + mouse (experimental)'
-    $dialog.ClientSize=New-Object System.Drawing.Size(480,390)
-    $dialog.StartPosition='CenterParent'; $dialog.FormBorderStyle='FixedDialog'
+    $dialog.Text=Phrase 'Keyboard and mouse'
+    $dialog.ClientSize=New-Object System.Drawing.Size(555,505)
+    $dialog.StartPosition='CenterParent'
+    $dialog.FormBorderStyle='FixedDialog'
     $dialog.MaximizeBox=$false; $dialog.MinimizeBox=$false
     $dialog.Font=$form.Font; $dialog.BackColor=$form.BackColor; $dialog.ForeColor=$form.ForeColor
-    $help=New-Object System.Windows.Forms.Label
-    $help.SetBounds(20,16,440,270)
-    $help.Text="WASD: move | Mouse / IJKL: camera`nSpace: A (jump / confirm)`nHold Shift: B (run / dash)`nE: B (interact / back)`nLeft mouse: X (attack) | R: Y (roll)`nHold Q: LT (crouch) | Right mouse: RT (command)`nF: LB (throw mode) | C: RB (ability)`nArrows: D-pad | V: LS click | Middle mouse: RS click`nEnter: pause (Start) | Tab: map (Back) | Esc: quit`n`nXbox prompts remain in-game. Controller stays available.`nAlt+Tab releases the mouse. Use this profile for testing;`nremapping and in-game keyboard icons will follow."
-    $dialog.Controls.Add($help)
+    $y=15
+    foreach($row in $rows){
+        $key=New-Object System.Windows.Forms.Label
+        $key.Text=Phrase $row[0]; $key.SetBounds(20,$y,150,23)
+        $key.ForeColor=[System.Drawing.Color]::FromArgb(236,225,173)
+        $action=New-Object System.Windows.Forms.Label
+        $action.Text=Phrase $row[1]; $action.SetBounds(173,$y,358,23)
+        $dialog.Controls.AddRange(@($key,$action))
+        $y+=23
+    }
+    $note=New-Object System.Windows.Forms.Label
+    $note.Text=Phrase 'Xbox prompts remain in-game. Actions depend on context.'
+    $note.SetBounds(20,370,510,43); $dialog.Controls.Add($note)
     $caption=New-Object System.Windows.Forms.Label
-    $caption.Text='Mouse sensitivity'; $caption.SetBounds(20,290,180,28)
+    $caption.Text=Phrase 'Mouse sensitivity'; $caption.SetBounds(20,420,225,28)
     $dialog.Controls.Add($caption)
     $sensitivity=New-Object System.Windows.Forms.NumericUpDown
-    $sensitivity.SetBounds(220,290,120,28); $sensitivity.DecimalPlaces=2
+    $sensitivity.SetBounds(246,420,115,28); $sensitivity.DecimalPlaces=2
     $sensitivity.Minimum=0.01; $sensitivity.Maximum=10; $sensitivity.Increment=0.1
     $sensitivity.Value=[decimal]$script:mouseSensitivity
     $dialog.Controls.Add($sensitivity)
     $ok=New-Object System.Windows.Forms.Button
-    $ok.Text='OK'; $ok.SetBounds(340,340,120,32); $ok.DialogResult='OK'
+    $ok.Text='OK'; $ok.SetBounds(410,455,120,32); $ok.DialogResult='OK'
     $dialog.Controls.Add($ok); $dialog.AcceptButton=$ok
-    if($dialog.ShowDialog($form) -eq 'OK'){$script:mouseSensitivity=[double]$sensitivity.Value}
-    $dialog.Dispose()
-})
+    try {
+        if ($ValidateOnly) {
+            foreach ($control in $dialog.Controls) {
+                if (!$dialog.ClientRectangle.Contains($control.Bounds)) { throw 'A controls dialog field is clipped.' }
+                foreach ($other in $dialog.Controls) {
+                    if ($control -ne $other -and $control.Bounds.IntersectsWith($other.Bounds)) {
+                        throw 'Controls dialog fields overlap.'
+                    }
+                }
+            }
+            if ($dialog.Controls.Count -ne 2*$rows.Count+4) { throw 'Controls dialog is incomplete.' }
+        } elseif ($dialog.ShowDialog($form) -eq 'OK') {
+            $script:mouseSensitivity=[double]$sensitivity.Value
+        }
+    } finally { $dialog.Dispose() }
+}
+$controlHelp.Add_Click({ Show-MajinControls })
 
 $script:recordPerformance=$true
 $script:includeHardware=$false
 function Show-MajinDiagnosticsOptions([switch]$ValidateOnly) {
     $dialog=New-Object System.Windows.Forms.Form
-    $dialog.Text='Local diagnostics / privacy'
+    $dialog.Text=Phrase 'Local diagnostics / privacy'
     $dialog.ClientSize=New-Object System.Drawing.Size(570,355)
     $dialog.StartPosition='CenterParent';$dialog.FormBorderStyle='FixedDialog'
     $dialog.MaximizeBox=$false;$dialog.MinimizeBox=$false
     $dialog.Font=$form.Font;$dialog.BackColor=$form.BackColor;$dialog.ForeColor=$form.ForeColor
     $frames=New-Object System.Windows.Forms.CheckBox
-    $frames.Text='Record FPS / frame times locally'
+    $frames.Text=Phrase 'Record FPS / frame times locally'
     $frames.SetBounds(20,16,530,30);$frames.Checked=$script:recordPerformance
     $dialog.Controls.Add($frames)
     $hardware=New-Object System.Windows.Forms.CheckBox
-    $hardware.Text='Include optional CPU, RAM and GPU/driver details'
+    $hardware.Text=Phrase 'Include optional CPU, RAM and GPU/driver details'
     $hardware.SetBounds(20,54,530,30);$hardware.Checked=$script:includeHardware
     $dialog.Controls.Add($hardware)
     $explanation=New-Object System.Windows.Forms.Label
-    $explanation.SetBounds(20,98,530,150)
-    $explanation.Text="Files stay in reports. No automatic upload or online tracking.`nFrame CSV measures guest swap intervals, including pauses/loading;`nthis is not GPU execution or monitor display timing.`nThe active graphics adapter already appears in the game log.`nOptional hardware details exclude account/computer names, serial`nnumbers, UUIDs, IP/MAC addresses and installed applications.`nReview the diagnostic ZIP before sharing it."
+    $explanation.SetBounds(20,98,530,172)
+    $explanation.Text=if ($script:language -eq 'en') {
+        "Files stay in reports. No automatic upload or online tracking.`nFrame CSV measures guest swap intervals, including pauses/loading.`nThe active graphics adapter already appears in the game log.`nOptional hardware details exclude account/computer names, serial numbers, UUIDs, IP/MAC addresses and installed applications.`nReview the diagnostic ZIP before sharing it."
+    } else { Phrase 'Diagnostic privacy notes' }
     $dialog.Controls.Add($explanation)
     $collect=New-Object System.Windows.Forms.Button
-    $collect.Text='Create diagnostic ZIP';$collect.SetBounds(20,280,220,40)
+    $collect.Text=Phrase 'Create diagnostic ZIP';$collect.SetBounds(20,280,220,40)
     $dialog.Controls.Add($collect)
     $collect.Add_Click({
         $dialog.UseWaitCursor=$true;$collect.Enabled=$false
         try {
             $result=& (Join-Path $PSScriptRoot 'collect-diagnostics.ps1') -IncludeHardware:$hardware.Checked -SkipHardware:(!$hardware.Checked)
-            [void][System.Windows.Forms.MessageBox]::Show(($result -join "`n"),'Local diagnostic ZIP')
-        }catch{[void][System.Windows.Forms.MessageBox]::Show('Unable to collect diagnostics. Game logs remain in reports.','Diagnostics')}
+            [void][System.Windows.Forms.MessageBox]::Show(($result -join "`n"),(Phrase 'Local diagnostic ZIP'))
+        }catch{[void][System.Windows.Forms.MessageBox]::Show((Phrase 'Unable to collect diagnostics. Game logs remain in reports.'),(Phrase 'Diagnostics'))}
         finally{$dialog.UseWaitCursor=$false;$collect.Enabled=$true}
     }.GetNewClosure())
     $ok=New-Object System.Windows.Forms.Button
@@ -175,56 +286,13 @@ function Show-MajinDiagnosticsOptions([switch]$ValidateOnly) {
     $dialog.Dispose()
 }
 $diagnostics=New-Object System.Windows.Forms.Button
-$diagnostics.Text='Diagnostics / privacy'
+Set-LocalizedLabel $diagnostics 'Diagnostics / privacy'
 $diagnostics.SetBounds(430,538,204,46)
 $diagnostics.FlatStyle='Flat';$diagnostics.BackColor=[System.Drawing.Color]::FromArgb(38,49,46)
 $form.Controls.Add($diagnostics)
 $diagnostics.Add_Click({Show-MajinDiagnosticsOptions})
 
-# Keep the command reference visible before starting a session.
-$guide=New-Object System.Windows.Forms.Panel
-$guide.SetBounds(650,150,380,444)
-$guide.BackColor=[System.Drawing.Color]::FromArgb(28,40,36)
-$form.Controls.Add($guide)
-$guideHeading=New-Object System.Windows.Forms.Label
-$guideHeading.Text='KEYBOARD + MOUSE'
-$guideHeading.SetBounds(16,12,348,26)
-$guideHeading.ForeColor=[System.Drawing.Color]::FromArgb(236,225,173)
-$guide.Controls.Add($guideHeading)
-$rows=@(
-    @('WASD','Move (left stick)'),
-    @('Mouse / IJKL','Camera (right stick)'),
-    @('Space','Jump / confirm (A)'),
-    @('Hold Shift','Run / dash (B)'),
-    @('E','Interact / back (B)'),
-    @('Left mouse','Attack (X)'),
-    @('R','Roll (Y)'),
-    @('Hold Q','Crouch (LT)'),
-    @('Right mouse','Command Majin (RT)'),
-    @('F / C','Throw mode (LB) / ability (RB)'),
-    @('Arrow keys','D-pad'),
-    @('V / Middle mouse','Stick clicks (LS / RS)'),
-    @('Enter / Tab','Pause menu / map'),
-    @('Esc','Quit confirmation')
-)
-$y=46
-foreach($row in $rows){
-    $key=New-Object System.Windows.Forms.Label
-    $key.Text=$row[0]; $key.SetBounds(16,$y,145,25)
-    $key.ForeColor=[System.Drawing.Color]::FromArgb(236,225,173)
-    $guide.Controls.Add($key)
-    $action=New-Object System.Windows.Forms.Label
-    $action.Text=$row[1]; $action.SetBounds(163,$y,210,25)
-    $action.Font=New-Object System.Drawing.Font('Segoe UI',9)
-    $guide.Controls.Add($action)
-    $y+=25
-}
-$note=New-Object System.Windows.Forms.Label
-$note.Text='Xbox prompts remain in-game. Actions depend on context.'
-$note.SetBounds(16,402,348,38)
-$note.Font=New-Object System.Drawing.Font('Segoe UI',9)
-$guide.Controls.Add($note)
-
+$saved=$null
 if (Test-Path -LiteralPath $settingsPath) {
     try {
         $saved=Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json
@@ -235,6 +303,8 @@ if (Test-Path -LiteralPath $settingsPath) {
         if ($has60 -and $saved.FrameRateMode -eq '60') { $frameRate.SelectedIndex=1 }
         $pathIndex = [Array]::IndexOf($renderingKeys,[string]$saved.RenderingPath)
         if ($pathIndex -ge 0) { $renderingPath.SelectedIndex=$pathIndex }
+        $upscalerIndex=[Array]::IndexOf($upscalerKeys,[string]$saved.Upscaler)
+        if ($hasUpscaler -and $upscalerIndex -ge 0) { $upscaler.SelectedIndex=$upscalerIndex }
         if ($saved.PostEffect -eq 'fxaa') { $effect.SelectedIndex=1 }
         if ($saved.RecordPerformance -is [bool]) { $script:recordPerformance=$saved.RecordPerformance }
         if ($saved.IncludeHardware -is [bool]) { $script:includeHardware=$saved.IncludeHardware }
@@ -243,35 +313,123 @@ if (Test-Path -LiteralPath $settingsPath) {
             $script:mouseSensitivity=[double]$saved.MouseSensitivity
         }
     } catch {
-        [System.Windows.Forms.MessageBox]::Show('Saved settings could not be read. Defaults will be used.','Majin') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show((Phrase 'Saved settings could not be read. Defaults will be used.'),'Majin') | Out-Null
     }
 }
+$manualScale=$scale.SelectedIndex
+$manualPath=$renderingPath.SelectedIndex
+function Update-MajinUpscalingChoice {
+    $active=$upscaler.SelectedIndex -gt 0
+    if ($active -and $scale.Enabled) {
+        $script:manualScale=$scale.SelectedIndex
+        $script:manualPath=$renderingPath.SelectedIndex
+    }
+    if ($active) {
+        if ($size.SelectedItem -notin @('1920x1080','2560x1440')) { $size.SelectedItem='1920x1080' }
+        $scale.SelectedIndex=0
+        $renderingPath.SelectedIndex=2
+    } elseif (!$scale.Enabled) {
+        $scale.SelectedIndex=$manualScale
+        $renderingPath.SelectedIndex=$manualPath
+    }
+    $scale.Enabled=!$active
+    $renderingPath.Enabled=!$active
+}
+$upscaler.Add_SelectedIndexChanged({if (!$script:refreshingLanguage) { Update-MajinUpscalingChoice }})
+$size.Add_SelectedIndexChanged({
+    if (!$script:refreshingLanguage -and $upscaler.SelectedIndex -gt 0 -and $size.SelectedItem -notin @('1920x1080','2560x1440')) {
+        $size.SelectedItem='1920x1080'
+    }
+})
+Update-MajinUpscalingChoice
 . (Join-Path $PSScriptRoot 'game-data.ps1')
+$gameLanguageByEdition=@{ PAL='FollowLauncher'; USA='FollowLauncher' }
+foreach ($edition in 'PAL','USA') {
+    $preference=[string]$saved.GameLanguages.$edition
+    if ($preference -cin @(Get-MajinGameLanguageCodes $edition)) { $gameLanguageByEdition[$edition]=$preference }
+}
+$script:gameLanguageEdition=''
+$script:gameLanguageSupported=$false
+$script:changingGameLanguageOptions=$false
+function Update-GameLanguageInfo {
+    $gameLanguageInfo.Text=if ($script:gameLanguageSupported) {
+        $effective=Resolve-MajinGameLanguage $script:gameLanguageEdition $gameLanguageByEdition[$script:gameLanguageEdition] $script:language
+        (Phrase '{0} disc | Game starts in {1}') -f $script:gameLanguageEdition,(Phrase $majinGameLanguages[$effective.Code].Name)
+    } elseif ($script:gameLanguageEdition) {
+        Phrase 'This build does not support game language selection.'
+    } else {
+        Phrase 'Select or import a supported disc.'
+    }
+}
+function Update-GameLanguageChoices {
+    $script:changingGameLanguageOptions=$true
+    $gameLanguageChoice.BeginUpdate()
+    try {
+        $gameLanguageChoice.Items.Clear()
+        [void]$gameLanguageChoice.Items.Add((Phrase 'Follow launcher language'))
+        if ($script:gameLanguageSupported) {
+            foreach ($code in Get-MajinGameLanguageCodes $script:gameLanguageEdition) {
+                [void]$gameLanguageChoice.Items.Add((Phrase $majinGameLanguages[$code].Name))
+            }
+            $codes=@('FollowLauncher')+@(Get-MajinGameLanguageCodes $script:gameLanguageEdition)
+            $gameLanguageChoice.SelectedIndex=[Array]::IndexOf($codes,$gameLanguageByEdition[$script:gameLanguageEdition])
+        } else {
+            $gameLanguageChoice.SelectedIndex=0
+        }
+        $gameLanguageChoice.Enabled=$script:gameLanguageSupported
+        $renderTooltip.SetToolTip($gameLanguageChoice,(Phrase 'Sets menus, subtitles and voices the next time you start the game.'))
+        Update-GameLanguageInfo
+    } finally {
+        $gameLanguageChoice.EndUpdate()
+        $script:changingGameLanguageOptions=$false
+    }
+}
+function Update-GameLanguageDisc([string]$Path) {
+    $script:gameLanguageEdition=''
+    $script:gameLanguageSupported=$false
+    try {
+        $disc=Resolve-MajinGameData -Path $Path -WithEdition
+        $script:gameLanguageEdition=$disc.Edition
+        $runtime=Get-MajinEditionRuntime -Edition $disc.Edition -Configuration $Configuration
+        $script:gameLanguageSupported=Test-MajinGameLanguageRuntime $runtime $disc.Edition $Configuration
+    } catch {
+        # A path may be incomplete while being edited. Play still reports exact validation errors.
+    }
+    Update-GameLanguageChoices
+}
+$gameLanguageChoice.Add_SelectedIndexChanged({
+    if ($script:changingGameLanguageOptions -or !$script:gameLanguageSupported -or $gameLanguageChoice.SelectedIndex -lt 0) { return }
+    $codes=@('FollowLauncher')+@(Get-MajinGameLanguageCodes $script:gameLanguageEdition)
+    $gameLanguageByEdition[$script:gameLanguageEdition]=$codes[$gameLanguageChoice.SelectedIndex]
+    Update-GameLanguageInfo
+})
 $dataLabel=New-Object System.Windows.Forms.Label
-$dataLabel.Text='Game data folder'; $dataLabel.SetBounds(32,610,150,26)
+Set-LocalizedLabel $dataLabel 'Game data folder'; $dataLabel.SetBounds(32,610,150,26)
 $dataLabel.BackColor=[System.Drawing.Color]::Transparent
 $form.Controls.Add($dataLabel)
 $dataPath=New-Object System.Windows.Forms.TextBox
 $dataPath.SetBounds(187,607,500,28)
 try {$dataPath.Text=Get-MajinGameDataPath} catch {$dataPath.Text=''}
 $form.Controls.Add($dataPath)
+$dataPath.Add_TextChanged({Update-GameLanguageDisc $dataPath.Text})
+Update-GameLanguageDisc $dataPath.Text
 $browse=New-Object System.Windows.Forms.Button
-$browse.Text='Browse...'; $browse.SetBounds(703,605,140,32)
+Set-LocalizedLabel $browse 'Browse...'; $browse.SetBounds(703,605,140,32)
 $form.Controls.Add($browse)
 $browse.Add_Click({
     $dialog=New-Object System.Windows.Forms.FolderBrowserDialog
-    $dialog.Description='Select the extracted Majin game folder containing default.xex.'
+    $dialog.Description=Phrase 'Select the extracted Majin game folder containing default.xex.'
     $dialog.ShowNewFolderButton=$false
     if(Test-Path -LiteralPath $dataPath.Text -PathType Container){$dialog.SelectedPath=$dataPath.Text}
     try {if($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){$dataPath.Text=$dialog.SelectedPath}}
     finally {$dialog.Dispose()}
 })
 $import=New-Object System.Windows.Forms.Button
-$import.Text='Import ISO...'; $import.SetBounds(853,605,150,32)
+Set-LocalizedLabel $import 'Import ISO...'; $import.SetBounds(853,605,150,32)
 $form.Controls.Add($import)
 $import.Add_Click({
     $picker=New-Object System.Windows.Forms.OpenFileDialog
-    $picker.Title='Select your Xbox 360 disc image'
+    $picker.Title=Phrase 'Select your Xbox 360 disc image'
     $picker.Filter='Xbox 360 disc image (*.iso)|*.iso'
     $disc=$null; $progressWindow=$null
     try {
@@ -280,25 +438,37 @@ $import.Add_Click({
         $form.UseWaitCursor=$true
         $disc=New-Object MajinDisc.Image($picker.FileName)
         $info=$disc.Details
-        $details="Title ID: $($info.TitleId)`nMedia ID: $($info.MediaId)`nVersion: $($info.Version)`nAllowed regions: $($info.Regions)`nRegion mask: $($info.RegionMask)`n`nRegion permissions do not identify a retail edition."
+        $details=@(
+            (Phrase 'Title ID: {0}') -f $info.TitleId
+            (Phrase 'Media ID: {0}') -f $info.MediaId
+            (Phrase 'Version: {0}') -f $info.Version
+            (Phrase 'Allowed regions: {0}') -f $info.Regions
+            (Phrase 'Region mask: {0}') -f $info.RegionMask
+            ''
+            Phrase 'Region permissions do not identify a retail edition.'
+        ) -join "`n"
         if(!$info.Supported){
-            [void][System.Windows.Forms.MessageBox]::Show("$details`n`nThis game/revision is not supported yet. Nothing was imported.",'Unsupported disc')
+            $explanation=Phrase 'This game or revision is unsupported. Nothing was imported.'
+            [void][System.Windows.Forms.MessageBox]::Show("$details`n`n$explanation",(Phrase 'Unsupported disc'))
             return
         }
+        $null=Get-MajinEditionRuntime -Edition $info.Edition -Configuration $Configuration
+        $edition=(Phrase 'Edition: {0}') -f $info.Edition
         $gb=[Math]::Round($info.Bytes/1GB,2)
-        if([System.Windows.Forms.MessageBox]::Show("$details`n`nSupported revision. Import $gb GB into the project?`nYour existing saves will be preserved.",'Import ISO','OKCancel') -ne 'OK'){return}
+        $confirmation=(Phrase 'Import {0} GB into this installation? Existing saves are kept.') -f $gb
+        if([System.Windows.Forms.MessageBox]::Show("$edition`n$details`n`n$confirmation",(Phrase 'Import ISO'),'OKCancel') -ne 'OK'){return}
         $progressWindow=New-Object System.Windows.Forms.Form
-        $progressWindow.Text='Importing ISO'; $progressWindow.ClientSize=New-Object System.Drawing.Size(440,85)
+        $progressWindow.Text=Phrase 'Importing ISO'; $progressWindow.ClientSize=New-Object System.Drawing.Size(440,85)
         $progressWindow.StartPosition='CenterParent'; $progressWindow.ControlBox=$false
         $progressWindow.FormBorderStyle='FixedDialog'
         $bar=New-Object System.Windows.Forms.ProgressBar
         $bar.SetBounds(20,25,400,30); $progressWindow.Controls.Add($bar)
         $progressWindow.Show($form); $form.Enabled=$false
         $progress=[Action[int]]{param($percent) $bar.Value=$percent; [System.Windows.Forms.Application]::DoEvents()}
-        $dataPath.Text=Import-MajinDisc -Image $disc -Progress $progress
-        [void][System.Windows.Forms.MessageBox]::Show('Import complete. You can now press Play.','Majin')
+        $dataPath.Text=Import-MajinDisc -Image $disc -Progress $progress -Configuration $Configuration
+        [void][System.Windows.Forms.MessageBox]::Show((Phrase 'Import complete. You can now press Play.'),'Majin')
     } catch {
-        [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message,'Unable to import disc')
+        [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message,(Phrase 'Unable to import disc'))
     } finally {
         if($disc){$disc.Dispose()}
         if($progressWindow){$progressWindow.Close();$progressWindow.Dispose()}
@@ -306,9 +476,9 @@ $import.Add_Click({
     }
 })
 $play=New-Object System.Windows.Forms.Button
-$play.Text='Play'; $play.SetBounds(207,538,210,46); $form.Controls.Add($play)
+Set-LocalizedLabel $play 'Play'; $play.SetBounds(207,538,210,46); $form.Controls.Add($play)
 $cancel=New-Object System.Windows.Forms.Button
-$cancel.Text='Cancel'; $cancel.SetBounds(32,538,155,46); $form.Controls.Add($cancel)
+Set-LocalizedLabel $cancel 'Cancel'; $cancel.SetBounds(32,538,155,46); $form.Controls.Add($cancel)
 $play.FlatStyle='Flat'
 $play.BackColor=[System.Drawing.Color]::FromArgb(191,165,104)
 $play.ForeColor=[System.Drawing.Color]::FromArgb(20,29,28)
@@ -318,32 +488,77 @@ $cancel.Add_Click({$form.Close()})
 $form.CancelButton=$cancel
 $play.Add_Click({
     try {
-        $selectedGameData=Save-MajinGameDataPath -Path $dataPath.Text
-        $options=@{Configuration=$Configuration; GameDataRoot=$selectedGameData; WindowSize=[string]$size.SelectedItem; Fullscreen=($mode.SelectedIndex -eq 0);
-            VSync=($sync.SelectedIndex -eq 0); RenderScale=($scale.SelectedIndex+1);
+        $discSelection=Save-MajinGameDataPath -Path $dataPath.Text -Configuration $Configuration -WithEdition
+        if (!$discSelection.Supports60Fps) { $frameRate.SelectedIndex=0 }
+        $active=$upscaler.SelectedIndex -gt 0
+        $scaleIndex=if ($active) { $manualScale } else { $scale.SelectedIndex }
+        $pathIndex=if ($active) { $manualPath } else { $renderingPath.SelectedIndex }
+        $options=@{Configuration=$Configuration; GameDataRoot=$discSelection.Path; WindowSize=[string]$size.SelectedItem; Fullscreen=($mode.SelectedIndex -eq 0);
+            VSync=($sync.SelectedIndex -eq 0); RenderScale=($scaleIndex+1);
             PostEffect=(@('none','fxaa')[$effect.SelectedIndex]);
             FrameRateMode=(@('Original','60')[$frameRate.SelectedIndex]);
-            RenderingPath=$renderingKeys[$renderingPath.SelectedIndex];
+            RenderingPath=$renderingKeys[$pathIndex]; Upscaler=$upscalerKeys[$upscaler.SelectedIndex];
             InputMode=(@('Controller','KeyboardMouse')[$inputMode.SelectedIndex]);
             MouseSensitivity=$script:mouseSensitivity;RecordPerformance=$script:recordPerformance;IncludeHardware=$script:includeHardware}
         $folder=Split-Path $settingsPath -Parent
         New-Item -ItemType Directory -Force -Path $folder | Out-Null
         $tempPath="$settingsPath.tmp"
-        $options | ConvertTo-Json | Set-Content -LiteralPath $tempPath -Encoding UTF8
+        $settings=$options.Clone()
+        $settings.GameLanguages=$gameLanguageByEdition
+        $settings | ConvertTo-Json | Set-Content -LiteralPath $tempPath -Encoding UTF8
         Move-Item -LiteralPath $tempPath -Destination $settingsPath -Force
+        $options.GameLanguage=if ($script:gameLanguageSupported) { $gameLanguageByEdition[$discSelection.Edition] } else { 'FollowLauncher' }
+        $options.LauncherLanguage=$script:language
         $form.Hide()
-        & (Join-Path $PSScriptRoot 'run.ps1') @options
+        & (Join-Path $PSScriptRoot 'run.ps1') @options -ShowOverlay
         $form.Close()
     } catch {
+        if ($ValidateLaunch) { throw }
         $form.Show()
-        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message,'Unable to launch Majin') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message,(Phrase 'Unable to launch Majin')) | Out-Null
+    }
+})
+function Update-LauncherLanguage([string]$locale) {
+    $script:language=$locale
+    $script:refreshingLanguage=$true
+    try {
+        foreach($entry in $localizedLabels) { $entry.Control.Text=Phrase $entry.Text }
+        foreach($entry in $localizedChoices) {
+            $choice=$entry.Control
+            if($choice -eq $gameLanguageChoice) { continue }
+            $index=$choice.SelectedIndex
+            $choice.BeginUpdate()
+            try {
+                for($i=0; $i -lt $entry.Items.Count; $i++) {
+                    $choice.Items[$i]=Phrase $entry.Items[$i]
+                }
+                $choice.SelectedIndex=$index
+            } finally { $choice.EndUpdate() }
+        }
+        Update-LauncherTooltips
+        Update-GameLanguageChoices
+    } finally { $script:refreshingLanguage=$false }
+}
+$languageChoice.Add_SelectedIndexChanged({
+    if ($languageChoice.SelectedIndex -lt 0) { return }
+    Update-LauncherLanguage $languageKeys[$languageChoice.SelectedIndex]
+    if (!$ValidateOnly) {
+        try {
+            New-Item -ItemType Directory -Force -Path (Split-Path $languagePath -Parent) | Out-Null
+            $script:language | ConvertTo-Json | Set-Content -LiteralPath "$languagePath.tmp" -Encoding UTF8
+            Move-Item -LiteralPath "$languagePath.tmp" -Destination $languagePath -Force
+        } catch { Write-Warning 'Unable to save the launcher language preference.' }
     }
 })
 if ($ValidateOnly) {
+    Show-MajinControls -ValidateOnly
     Show-MajinDiagnosticsOptions -ValidateOnly
     if (!$form.BackgroundImage -or !$launcherIcon -or !$launcherLogo) {throw 'Packaged launcher background, logo or icon was not loaded.'}
     Write-Output 'Launcher background, transparent logo and custom icon loaded from relative asset paths.'
     $expectedPath=switch ($saved.RenderingPath) { 'ROV' {1} 'RTV' {2} default {0} }
+    $expectedUpscaler=if ($hasUpscaler -and $saved.Upscaler -in $upscalerKeys) { $saved.Upscaler } else { 'Off' }
+    if ($upscalerKeys[$upscaler.SelectedIndex] -ne $expectedUpscaler) {throw 'Saved upscaler was not restored.'}
+    if ($expectedUpscaler -ne 'Off') { $upscaler.SelectedIndex=0 }
     if($renderingPath.SelectedIndex -ne $expectedPath){throw 'Saved rendering path was not restored.'}
     $expectedFrame=if($has60 -and $saved -and $saved.FrameRateMode -eq '60'){1}else{0}
     if($frameRate.SelectedIndex -ne $expectedFrame){throw 'Saved frame mode was not restored.'}
@@ -364,8 +579,9 @@ if ($ValidateOnly) {
     $form.Show()
     $form.CreateControl()
     $form.PerformLayout()
-    foreach ($choice in @($size,$mode,$scale,$effect,$sync,$frameRate,$api,$renderingPath,$inputMode,$dataPath,$browse,$import)) {
-        foreach ($control in $form.Controls) {
+    foreach ($choice in @($languageChoice,$gameLanguageChoice,$size,$mode,$scale,$effect,$sync,$frameRate,$upscaler,$renderingPath,$inputMode,$dataPath,$browse,$import)) {
+        if (!$choice.Parent.ClientRectangle.Contains($choice.Bounds)) { throw 'A selection field is clipped.' }
+        foreach ($control in $choice.Parent.Controls) {
             if ($control -ne $choice -and $control.Bounds.IntersectsWith($choice.Bounds)) {
                 throw 'A selection field overlaps another control.'
             }
@@ -379,16 +595,92 @@ if ($ValidateOnly) {
     $frameRate.SelectedIndex=1
     $inputMode.SelectedIndex=1
     $renderingPath.SelectedIndex=1
-    if($renderingPath.SelectedItem -ne 'ROV Compatibility'){throw 'ROV selection failed.'}
+    if($renderingPath.SelectedItem -ne (Phrase 'ROV Compatibility')){throw 'ROV selection failed.'}
     $renderingPath.SelectedIndex=2
-    if($renderingPath.SelectedItem -ne 'RTV Compatibility (test)'){throw 'RTV selection failed.'}
-    if($inputMode.SelectedItem -ne 'Keyboard + mouse (test)'){throw 'Input selection failed.'}
+    if($renderingPath.SelectedItem -ne (Phrase 'RTV Compatibility (test)')){throw 'RTV selection failed.'}
+    if($inputMode.SelectedItem -ne (Phrase 'Keyboard + mouse (test)')){throw 'Input selection failed.'}
     if ($size.SelectedItem -ne '2560x1440' -or $scale.SelectedIndex -ne 1) { throw 'Selection validation failed.' }
+    $selectedLocale=$languageChoice.SelectedIndex
+    $layoutIssues=[Collections.Generic.List[string]]::new()
+    for($index=0; $index -lt $languageKeys.Count; $index++) {
+        $languageChoice.SelectedIndex=$index
+        if ($script:language -ne $languageKeys[$index] -or $play.Text -ne (Phrase 'Play') -or
+            $renderingPath.SelectedIndex -ne 2 -or $size.SelectedItem -ne '2560x1440') {
+            throw 'Changing launcher language changed active choices or left a label untranslated.'
+        }
+        foreach ($entry in $localizedLabels) {
+            $caption=$entry.Control
+            if ([System.Windows.Forms.TextRenderer]::MeasureText($caption.Text,$caption.Font).Width -gt $caption.Width) {
+                $layoutIssues.Add("The '$($entry.Text)' label does not fit in $script:language.")
+            }
+        }
+        foreach ($choice in @($languageChoice,$gameLanguageChoice,$size,$mode,$scale,$effect,$sync,$frameRate,$upscaler,$renderingPath,$inputMode)) {
+            foreach ($item in $choice.Items) {
+                if ([System.Windows.Forms.TextRenderer]::MeasureText($item,$choice.Font).Width -gt ($choice.Width-20)) {
+                    $layoutIssues.Add("The '$item' option does not fit in $script:language.")
+                }
+            }
+        }
+    }
+    if ($layoutIssues.Count) { throw ($layoutIssues -join "`n") }
+    $languageChoice.SelectedIndex=$selectedLocale
+    Write-Output ('Verified localized launcher controls: '+$script:language)
+    if ($ValidationGameDataPaths) {
+        $originalPath=$dataPath.Text
+        $originalChoices=$gameLanguageByEdition.Clone()
+        $testChoices=@{ PAL='pt-PT'; USA='fr' }
+        foreach ($path in $ValidationGameDataPaths) {
+            $dataPath.Text=$path
+            $testEdition=$script:gameLanguageEdition
+            if (!$gameLanguageChoice.Enabled -or !$testEdition) { throw 'Game language selector is disabled for a test disc.' }
+            $codes=@('FollowLauncher')+@(Get-MajinGameLanguageCodes $testEdition)
+            $expectedItems=$codes | ForEach-Object {
+                if ($_ -eq 'FollowLauncher') { Phrase 'Follow launcher language' } else { Phrase $majinGameLanguages[$_].Name }
+            }
+            if (($gameLanguageChoice.Items -join '|') -cne ($expectedItems -join '|')) { throw 'Incorrect edition language list.' }
+            $gameLanguageChoice.SelectedIndex=[Array]::IndexOf($codes,$testChoices[$testEdition])
+            if ($gameLanguageByEdition[$testEdition] -cne $testChoices[$testEdition]) { throw 'Manual game language was not selected.' }
+        }
+        foreach ($path in $ValidationGameDataPaths) {
+            $dataPath.Text=$path
+            $testEdition=$script:gameLanguageEdition
+            if ($gameLanguageChoice.SelectedItem -cne (Phrase $majinGameLanguages[$testChoices[$testEdition]].Name)) {
+                throw 'Switching discs changed the game language preference.'
+            }
+        }
+        $dataPath.Text=''
+        if ($gameLanguageChoice.Enabled) { throw 'Game languages are available without a disc.' }
+        foreach ($edition in 'PAL','USA') { $gameLanguageByEdition[$edition]=$originalChoices[$edition] }
+        $dataPath.Text=$originalPath
+        Write-Output 'Verified edition-specific game language menus and manual choice retention across disc switches.'
+    }
+    if ($hasUpscaler) {
+        $renderingPath.SelectedIndex=1
+        foreach ($index in 1,2) {
+            $upscaler.SelectedIndex=$index
+            if ($scale.SelectedIndex -ne 0 -or $scale.Enabled -or $renderingPath.SelectedIndex -ne 2 -or $renderingPath.Enabled) {
+                throw 'Temporal upscaling must select 720p internal rendering and RTV.'
+            }
+        }
+        $size.SelectedItem='3840x2160'
+        if ($size.SelectedItem -ne '1920x1080') { throw 'Upscaler accepted an unsupported output size.' }
+        $upscaler.SelectedIndex=0
+        if (!$scale.Enabled -or $scale.SelectedIndex -ne 1 -or !$renderingPath.Enabled -or $renderingPath.SelectedIndex -ne 1) {
+            throw 'Turning off upscaling must restore manual rendering settings.'
+        }
+        Write-Output 'FSR 3.1 and XeSS-SR selection, resolution limits and manual settings restoration verified.'
+    }
     $bitmap=New-Object System.Drawing.Bitmap($form.Width,$form.Height)
     $form.DrawToBitmap($bitmap,(New-Object System.Drawing.Rectangle(0,0,$form.Width,$form.Height)))
     $bitmap.Save((Join-Path (Split-Path $PSScriptRoot -Parent) 'reports/launcher-preview.png'))
     $bitmap.Dispose()
     Write-Output 'Settings and import controls are unobstructed; editable selections verified. Preview rendered.'
+} elseif ($ValidateLaunch) {
+    $form.ShowInTaskbar=$false
+    $form.StartPosition='Manual'
+    $form.Location=New-Object System.Drawing.Point(-10000,-10000)
+    $form.Show()
+    $play.PerformClick()
 } else {
     [void]$form.ShowDialog()
 }
