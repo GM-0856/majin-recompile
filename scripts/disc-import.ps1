@@ -1,11 +1,12 @@
 # ISO import helpers; independent of WinForms and external extractors.
 . (Join-Path $PSScriptRoot 'game-data.ps1')
-if(-not ('MajinDisc.Image' -as [type])) {Add-Type -Path (Join-Path $PSScriptRoot 'disc-image.cs')}
 function Import-MajinDisc {
     param([Parameter(Mandatory=$true)]$Image,
           [string]$ProjectRoot=(Split-Path $PSScriptRoot -Parent),
-          [Action[int]]$Progress)
+          [Action[int]]$Progress,
+          [ValidateSet('Debug','Release')][string]$Configuration='Release')
     if(!$Image.Details.Supported){throw 'Unsupported game or executable revision. No files were imported.'}
+    $null=Get-MajinEditionRuntime -Edition $Image.Details.Edition -Configuration $Configuration -ProjectRoot $ProjectRoot
     $container=Join-Path $ProjectRoot 'private/imports'
     New-Item -ItemType Directory -Path $container -Force | Out-Null
     $drive=New-Object System.IO.DriveInfo([System.IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $container).ProviderPath))
@@ -15,9 +16,10 @@ function Import-MajinDisc {
     $complete=Join-Path $container ('majin-'+$id)
     try {
         $Image.Extract($staging,$Progress)
-        $null=Resolve-MajinGameData -Path $staging
+        $validated=Resolve-MajinGameData -Path $staging -WithEdition
+        if ($validated.Edition -cne $Image.Details.Edition) {throw 'The extracted edition differs from the inspected disc.'}
         Move-Item -LiteralPath $staging -Destination $complete
-        return (Save-MajinGameDataPath -Path $complete -ProjectRoot $ProjectRoot)
+        return (Save-MajinGameDataPath -Path $complete -ProjectRoot $ProjectRoot -Configuration $Configuration)
     } catch {
         throw "Import did not complete: $($_.Exception.Message) Previous settings and saves are unchanged. Partial files, if any, remain in $staging"
     }

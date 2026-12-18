@@ -7,7 +7,7 @@ if($version -notmatch '^\d+\.\d+\.\d+-alpha\.\d+$'){throw 'Invalid candidate ver
 $name='Majin-Recompile-v'+$version+'-candidate-'+$Configuration.ToLower()+'-'+(Get-Date -Format 'yyyyMMdd-HHmmss')
 $destination=Join-Path $OutputParent $name
 if(Test-Path -LiteralPath $destination){throw 'Package destination already exists.'}
-$files=@('LICENSE','COPYRIGHT.md','VERSION','RELEASE_NOTES.md','scripts/collect-diagnostics.ps1','scripts/diagnostics-common.ps1','scripts/performance-metrics.cs','PERFORMANCE_DIAGNOSTICS.md','scripts/launcher.ps1','scripts/run.ps1','scripts/game-data.ps1','scripts/disc-import.ps1','scripts/disc-image.cs','scripts/set-game-data.ps1','KEYBOARD_MOUSE.md','ALPHA_RELEASE.md','ISO_IMPORT.md','THIRD_PARTY.md','AI_USAGE.md','SOURCE_BUILD.md','LICENSES/ReXGlue.txt','prototype/out/build/win-amd64-debug/majin.exe','prototype/out/build/win-amd64-debug/rexruntimed.dll','prototype/out/build/win-amd64-debug/rexgpu-xenosd.dll','prototype/out/build/win-amd64-debug/TracyClientd.dll')
+$files=@('LICENSE','COPYRIGHT.md','VERSION','RELEASE_NOTES.md','scripts/collect-diagnostics.ps1','scripts/diagnostics-common.ps1','scripts/performance-metrics.cs','PERFORMANCE_DIAGNOSTICS.md','scripts/launcher.ps1','scripts/launcher-languages.json','scripts/game-language.ps1','scripts/run.ps1','scripts/in-game-menu.cs','scripts/frame-rate.ps1','scripts/game-data.ps1','scripts/disc-import.ps1','scripts/disc-image.cs','scripts/set-game-data.ps1','KEYBOARD_MOUSE.md','ALPHA_RELEASE.md','ISO_IMPORT.md','THIRD_PARTY.md','AI_USAGE.md','SOURCE_BUILD.md','LICENSES/ReXGlue.txt','prototype/out/build/win-amd64-debug/majin.exe','prototype/out/build/win-amd64-debug/rexruntimed.dll','prototype/out/build/win-amd64-debug/rexgpu-xenosd.dll','prototype/out/build/win-amd64-debug/TracyClientd.dll')
 if($Configuration -eq 'Release'){
  $files=@($files | Where-Object {$_ -notlike '*TracyClientd.dll'} | ForEach-Object {$_.Replace('win-amd64-debug','win-amd64-release').Replace('rexruntimed.dll','rexruntime.dll').Replace('rexgpu-xenosd.dll','rexgpu-xenos.dll').Replace('TracyClientd.dll','TracyClient.dll')})
 }
@@ -37,6 +37,10 @@ if($BinaryInputDirectory -or $BuildRecord){
 function Get-PackageInput([string]$relative){
  if($BinaryInputDirectory -and $relative.StartsWith('prototype/out/build/')){return (Join-Path $BinaryInputDirectory (Split-Path $relative -Leaf))}
  return (Join-Path $root $relative)
+}
+$languageMarker="prototype/out/build/win-amd64-$($Configuration.ToLowerInvariant())/game-language.json"
+if(Test-Path -LiteralPath (Get-PackageInput $languageMarker) -PathType Leaf){
+ $files+=@($languageMarker)
 }
 foreach($relative in $files){
  $source=Get-PackageInput $relative

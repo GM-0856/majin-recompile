@@ -1,0 +1,2110 @@
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -10,10 +10,20 @@
+  */
+ 
+ #include <algorithm>
++#include <array>
++#include <bit>
++#include <chrono>
++#include <cmath>
+ #include <cstdarg>
+ #include <cstring>
++#include <fstream>
++#include <memory>
+ #include <sstream>
++#include <string_view>
++#include <unordered_map>
+ #include <utility>
++
++#include <DirectXPackedVector.h>
+ 
+ #include <rex/assert.h>
+ #include <rex/cvar.h>
+@@ -23,6 +33,7 @@
+ #include <rex/graphics/d3d12/graphics_system.h>
+ #include <rex/graphics/d3d12/shader.h>
+ #include <rex/graphics/flags.h>
++#include <rex/graphics/pipeline/texture/util.h>
+ #include <rex/graphics/registers.h>
+ #include <rex/graphics/util/draw.h>
+ #include <rex/graphics/xenos.h>
+@@ -32,6 +43,15 @@
+ #include <rex/ui/d3d12/d3d12_presenter.h>
+ #include <rex/ui/d3d12/d3d12_util.h>
+ 
++#include "camera_motion_tiled_generated.h"
++#include "fsr31_scene_resolve.h"
++#ifdef MAJIN_HAS_FSR31_PROBE
++#include "fsr31_scene_probe.h"
++#endif
++#ifdef MAJIN_HAS_SCENE_UPSCALER
++#include "scene_upscale_live.h"
++#endif
++
+ REXCVAR_DEFINE_BOOL(d3d12_bindless, true, "GPU/D3D12", "Use bindless resources where available")
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ 
+@@ -47,7 +67,1790 @@
+                     "Submit command list when PM4 primary buffer ends")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
++
++// Local diagnostics for locating renderer inputs for temporal upscaling.
++REXCVAR_DEFINE_INT32(majin_scene_probe_start_frame, 0, "GPU/D3D12",
++                     "First swap to sample scene metadata (1-based, 0 disables)")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_BOOL(majin_scene_probe_f10, false, "GPU/D3D12",
++                    "Capture up to three short scene samples with F10 in the game window")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_BOOL(majin_scene_probe_compare, false, "GPU/D3D12",
++                    "Compare candidate and final color pixels on the first sampled frame")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_BOOL(majin_scene_probe_camera, false, "GPU/D3D12",
++                    "Fingerprint four consecutive vertex constants used in scene draws")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_BOOL(majin_scene_probe_reproject, false, "GPU/D3D12",
++                    "Compare camera reprojection against adjacent sampled frames")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_BOOL(majin_scene_probe_gpu_motion, false, "GPU/D3D12",
++                    "Generate camera motion from the captured depth on the GPU")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_BOOL(majin_scene_probe_motion_reference, false, "GPU/D3D12",
++                    "Verify the GPU diagnostic with a known shift instead of camera motion")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_BOOL(majin_scene_probe_fsr31, false, "GPU/D3D12",
++                    "Export an FSR 3.1 preview of the sampled pre-HUD scene")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_INT32(majin_fsr_live_height, 0, "GPU/D3D12",
++                     "Enable experimental temporal upscaling at 1080p or 1440p")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_BOOL(majin_live_xess, false, "GPU/D3D12",
++                    "Use XeSS-SR for experimental temporal upscaling")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_BOOL(majin_upscale_start_off, false, "GPU/D3D12",
++                    "Start with regular presentation in a live upscaling session")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_STRING(majin_upscale_control_file, "", "GPU/D3D12",
++                      "Local per-session F11 upscaling control file")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_BOOL(majin_fsr_live_jitter, false, "GPU/D3D12",
++                    "Apply temporal jitter to the recognized scene pass")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_BOOL(majin_fsr_trace_color, false, "GPU/D3D12",
++                    "Log the resolve sequence when temporal upscaling loses scene color")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++
+ namespace rex::graphics::d3d12 {
++
++namespace {
++
++struct SceneDrawLayout {
++  uint32_t render_target_bits;
++  uint32_t color_write_mask;
++  uint32_t pitch;
++  int32_t scissor_right;
++  int32_t scissor_bottom;
++  bool depth_writes;
++  std::array<uint32_t, 1 + xenos::kMaxColorRenderTargets> formats;
++
++  bool operator==(const SceneDrawLayout&) const = default;
++};
++
++struct SceneResolve {
++  uint32_t after_draw;
++  uint32_t source;
++  uint32_t format;
++  uint32_t pitch;
++  uint32_t height;
++  uint32_t address;
++  uint32_t length;
++  uint32_t first_read_draw = 0;
++  uint32_t last_read_draw = 0;
++  uint32_t texture_uses = 0;
++  uint32_t first_texture_format = 0;
++  bool multiple_texture_formats = false;
++
++  bool CoversPage(uint32_t base_page) const {
++    if (!base_page) return false;
++    const uint64_t page_start = uint64_t(base_page) << 12;
++    return page_start < uint64_t(address) + length &&
++           uint64_t(address) < page_start + 4096;
++  }
++};
++
++using ReprojectionMatrix = std::array<double, 16>;
++
++bool InvertMatrix(const ReprojectionMatrix& matrix, ReprojectionMatrix& inverse) {
++  double rows[4][8]{};
++  for (size_t i = 0; i < 4; ++i) {
++    for (size_t j = 0; j < 4; ++j) rows[i][j] = matrix[i * 4 + j];
++    rows[i][i + 4] = 1.0;
++  }
++  for (size_t col = 0; col < 4; ++col) {
++    size_t pivot = col;
++    for (size_t row = col + 1; row < 4; ++row) {
++      if (std::abs(rows[row][col]) > std::abs(rows[pivot][col])) pivot = row;
++    }
++    const double divisor = rows[pivot][col];
++    if (!std::isfinite(divisor) || std::abs(divisor) < 1e-10) return false;
++    std::swap(rows[pivot], rows[col]);
++    for (double& cell : rows[col]) cell /= divisor;
++    for (size_t row = 0; row < 4; ++row) {
++      if (row == col) continue;
++      const double factor = rows[row][col];
++      for (size_t j = 0; j < 8; ++j) rows[row][j] -= factor * rows[col][j];
++    }
++  }
++  for (size_t i = 0; i < 4; ++i)
++    std::copy_n(rows[i] + 4, 4, inverse.begin() + i * 4);
++  return true;
++}
++
++ReprojectionMatrix MatrixRows(const std::array<float, 16>& values, bool transpose) {
++  ReprojectionMatrix rows;
++  for (size_t i = 0; i < 16; ++i) {
++    rows[i] = values[transpose ? 4 * (i % 4) + i / 4 : i];
++  }
++  return rows;
++}
++
++void ApplyViewport(ReprojectionMatrix& matrix, const draw_util::ViewportInfo& viewport,
++                   uint32_t width, uint32_t height) {
++  const double x = double(viewport.xy_extent[0]) / width;
++  const double y = double(viewport.xy_extent[1]) / height;
++  const double z = double(viewport.z_max) - viewport.z_min;
++  // Convert guest clip space to whole-surface XY and host depth while keeping W.
++  const double scale[]{x * viewport.ndc_scale[0], y * viewport.ndc_scale[1],
++                       z * viewport.ndc_scale[2]};
++  const double offset[]{2.0 * viewport.xy_offset[0] / width + x * (1.0 + viewport.ndc_offset[0]) - 1.0,
++                        1.0 - 2.0 * viewport.xy_offset[1] / height + y * (viewport.ndc_offset[1] - 1.0),
++                        viewport.z_min + z * viewport.ndc_offset[2]};
++  for (size_t axis = 0; axis < 3; ++axis) {
++    for (size_t col = 0; col < 4; ++col) {
++      matrix[4 * axis + col] = scale[axis] * matrix[4 * axis + col] + offset[axis] * matrix[12 + col];
++    }
++  }
++}
++
++bool MakeReprojection(const ReprojectionMatrix& previous, const ReprojectionMatrix& current,
++                      ReprojectionMatrix& transform) {
++  ReprojectionMatrix previous_inverse;
++  if (!InvertMatrix(previous, previous_inverse)) return false;
++  transform.fill(0);
++  for (size_t row = 0; row < 4; ++row) {
++    for (size_t col = 0; col < 4; ++col) {
++      for (size_t k = 0; k < 4; ++k) {
++        transform[row * 4 + col] += current[row * 4 + k] * previous_inverse[k * 4 + col];
++      }
++    }
++  }
++  return true;
++}
++
++struct ProjectedPoint {
++  double x, y, z;
++};
++
++bool ProjectPoint(const ReprojectionMatrix& matrix, double x, double y, double z,
++                  uint32_t width, uint32_t height, ProjectedPoint& result, double min_w = 1e-8) {
++  const double clip[4]{2.0 * (x + 0.5) / width - 1.0,
++                       1.0 - 2.0 * (y + 0.5) / height, z, 1.0};
++  double target[4]{};
++  for (size_t row = 0; row < 4; ++row) {
++    for (size_t col = 0; col < 4; ++col) target[row] += matrix[row * 4 + col] * clip[col];
++    if (!std::isfinite(target[row])) return false;
++  }
++  if (target[3] <= min_w) return false;
++  result = {(target[0] / target[3] + 1.0) * width * 0.5 - 0.5,
++            (1.0 - target[1] / target[3]) * height * 0.5 - 0.5,
++            target[2] / target[3]};
++  return true;
++}
++
++bool ReprojectPoint(const ReprojectionMatrix& matrix, double x, double y, double z,
++                    uint32_t width, uint32_t height, ProjectedPoint& result) {
++  return ProjectPoint(matrix, x, y, z, width, height, result) &&
++         result.x >= 0 && result.x <= width - 1 &&
++         result.y >= 0 && result.y <= height - 1 &&
++         result.z >= 0 && result.z <= 1;
++}
++
++struct ImagePatchMotion {
++  int x, y, dx, dy;
++};
++
++constexpr int kImageSearchX = 128, kImageSearchY = 80;
++
++template <typename ReadPrevious, typename ReadCurrent>
++bool FindImagePatch(ReadPrevious previous, ReadCurrent current, int width, int height,
++                    int x, int y, ImagePatchMotion& result) {
++  constexpr int radius = 4;
++  constexpr std::array<int, 5> offsets{-radius, -2, 0, 2, radius};
++  constexpr uint16_t max_error = 25 * 8, ambiguity_margin = 25;
++  constexpr uint16_t error_limit = max_error + ambiguity_margin;
++  if (x < radius || x >= width - radius || y < radius || y >= height - radius) return false;
++  std::array<uint8_t, 25> reference;
++  size_t sample = 0;
++  for (int dy : offsets)
++    for (int dx : offsets) reference[sample++] = previous(x + dx, y + dy);
++  const auto [dark, bright] = std::minmax_element(reference.begin(), reference.end());
++  if (int(*bright) - int(*dark) < 24) return false;
++
++  const auto difference = [&](int dx, int dy) {
++    uint16_t score = 0;
++    size_t i = 0;
++    for (int row : offsets) {
++      for (int col : offsets) {
++        score += std::abs(int(reference[i++]) - int(current(x + dx + col, y + dy + row)));
++      }
++      if (score > error_limit) return uint16_t(error_limit + 1);
++    }
++    return score;
++  };
++  const int left = std::max(-kImageSearchX, radius - x);
++  const int right = std::min(kImageSearchX, width - radius - 1 - x);
++  const int top = std::max(-kImageSearchY, radius - y);
++  const int bottom = std::min(kImageSearchY, height - radius - 1 - y);
++  const int stride = right - left + 1;
++  std::array<uint16_t, (2 * kImageSearchX + 1) * (2 * kImageSearchY + 1)> scores;
++  result = {x, y, 0, 0};
++  uint16_t best = difference(0, 0);
++  for (int dy = top; dy <= bottom; ++dy) {
++    for (int dx = left; dx <= right; ++dx) {
++      const auto score = difference(dx, dy);
++      scores[(dy - top) * stride + dx - left] = score;
++      if (score < best) {
++        best = score;
++        result.dx = dx;
++        result.dy = dy;
++      }
++    }
++  }
++  if (best > max_error || std::abs(result.dx) == kImageSearchX ||
++      std::abs(result.dy) == kImageSearchY) return false;
++  // A well-separated match rejects repeating patterns.
++  for (int dy = top; dy <= bottom; ++dy) {
++    for (int dx = left; dx <= right; ++dx) {
++      if (std::abs(dx - result.dx) <= 2 && std::abs(dy - result.dy) <= 2) continue;
++      if (scores[(dy - top) * stride + dx - left] <= best + ambiguity_margin) return false;
++    }
++  }
++  return true;
++}
++
++template <typename ReadPrevious, typename ReadCurrent>
++bool EstimateImagePatchMotion(ReadPrevious previous, ReadCurrent current, int width, int height,
++                              int x, int y, ImagePatchMotion& result) {
++  if (!FindImagePatch(previous, current, width, height, x, y, result)) return false;
++  ImagePatchMotion reverse;
++  return FindImagePatch(current, previous, width, height, x + result.dx, y + result.dy, reverse) &&
++         std::abs(result.dx + reverse.dx) <= 1 && std::abs(result.dy + reverse.dy) <= 1;
++}
++
++class SceneMotionGpu {
++ public:
++  static constexpr uint32_t kWidth = 1280, kHeight = 720;
++  static constexpr uint32_t kDepthCapacity = 4 * 1024 * 1024;
++
++  ID3D12Resource* motion() const { return motion_.Get(); }
++  ID3D12Resource* depth() const { return depth_.Get(); }
++
++  bool CopyDepth(D3D12CommandProcessor& processor, ID3D12Resource* source, uint32_t address,
++                 uint32_t length, xenos::Endian endian, bool float_depth) {
++    if (!length || length > kDepthCapacity || (length & 3)) return false;
++    if (!packed_depth_) {
++      D3D12_RESOURCE_DESC desc;
++      ui::d3d12::util::FillBufferResourceDesc(desc, kDepthCapacity, D3D12_RESOURCE_FLAG_NONE);
++      packed_depth_ = Allocate(processor.GetD3D12Provider().GetDevice(), desc,
++                               D3D12_RESOURCE_STATE_COPY_DEST, false);
++      if (!packed_depth_) return false;
++    }
++    processor.GetDeferredCommandList().D3DCopyBufferRegion(packed_depth_.Get(), 0, source,
++                                                          address, length);
++    constants_.depth_bytes = length;
++    constants_.depth_endian = uint32_t(endian);
++    constants_.float_depth = float_depth;
++    constants_.depth_clear = float_depth ? 0.0f : 1.0f;
++    return true;
++  }
++
++  bool Record(D3D12CommandProcessor& processor, const ReprojectionMatrix& current_to_previous,
++              bool read_back_motion, const std::array<float, 2>& jitter) {
++    auto* device = processor.GetD3D12Provider().GetDevice();
++    if (!Initialize(device)) return false;
++    ui::d3d12::util::DescriptorCpuGpuHandlePair descriptors[3];
++    if (!processor.RequestOneUseSingleViewDescriptors(3, descriptors)) return false;
++    D3D12_SHADER_RESOURCE_VIEW_DESC depth_view{};
++    depth_view.Format = DXGI_FORMAT_R32_TYPELESS;
++    depth_view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
++    depth_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++    depth_view.Buffer.NumElements = constants_.depth_bytes / 4;
++    depth_view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
++    device->CreateShaderResourceView(packed_depth_.Get(), &depth_view, descriptors[0].first);
++    device->CreateUnorderedAccessView(motion_.Get(), nullptr, nullptr, descriptors[1].first);
++    device->CreateUnorderedAccessView(depth_.Get(), nullptr, nullptr, descriptors[2].first);
++
++    std::copy(current_to_previous.begin(), current_to_previous.end(), constants_.transform.begin());
++    constants_.current_jitter_px = jitter;
++    auto& list = processor.GetDeferredCommandList();
++    processor.PushTransitionBarrier(packed_depth_.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
++                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++    processor.PushUAVBarrier(depth_.Get());
++    processor.SubmitBarriers();
++    processor.SetExternalPipeline(pipeline_.Get());
++    list.D3DSetComputeRootSignature(root_.Get());
++    list.D3DSetComputeRoot32BitConstants(0, sizeof(Constants) / sizeof(uint32_t), &constants_, 0);
++    for (uint32_t i = 0; i < std::size(descriptors); ++i) {
++      list.D3DSetComputeRootDescriptorTable(1 + i, descriptors[i].second);
++    }
++    list.D3DDispatch((kWidth + 7) / 8, (kHeight + 7) / 8, 1);
++    processor.PushTransitionBarrier(packed_depth_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                                    D3D12_RESOURCE_STATE_COPY_DEST);
++    if (!read_back_motion) {
++      processor.SubmitBarriers();
++      return true;
++    }
++    processor.PushTransitionBarrier(motion_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                                    D3D12_RESOURCE_STATE_COPY_SOURCE);
++    processor.SubmitBarriers();
++
++    D3D12_TEXTURE_COPY_LOCATION source{};
++    source.pResource = motion_.Get();
++    source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    D3D12_TEXTURE_COPY_LOCATION destination{};
++    destination.pResource = readback_.Get();
++    destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++    destination.PlacedFootprint = footprint_;
++    list.D3DCopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
++    processor.PushTransitionBarrier(motion_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
++                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++    processor.SubmitBarriers();
++    return true;
++  }
++
++  template <typename ReadDepth>
++  void Report(uint64_t frame, const ReprojectionMatrix& transform, bool reference_test,
++              ReadDepth read_depth) const {
++    std::vector<uint32_t> preview(size_t(kWidth) * kHeight, 0xff000000u);
++    const D3D12_RANGE range{0, static_cast<SIZE_T>(readback_bytes_)};
++    void* mapped = nullptr;
++    if (FAILED(readback_->Map(0, &range, &mapped))) {
++      REXGPU_WARN("[Majin scene probe] gpu_motion swap={} readback unavailable", frame);
++      return;
++    }
++    double x_sum = 0, y_sum = 0, max_motion = 0;
++    double error_sum = 0, max_error = 0;
++    uint32_t finite = 0, moving = 0, compared = 0, outside_tolerance = 0;
++    for (uint32_t y = 0; y < kHeight; ++y) {
++      const auto* row = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(mapped) +
++                                                        y * footprint_.Footprint.RowPitch);
++      for (uint32_t x = 0; x < kWidth; ++x) {
++        const float dx = DirectX::PackedVector::XMConvertHalfToFloat(row[2 * x]);
++        const float dy = DirectX::PackedVector::XMConvertHalfToFloat(row[2 * x + 1]);
++        if (!std::isfinite(dx) || !std::isfinite(dy)) continue;
++        const double magnitude = std::hypot(double(dx), double(dy));
++        x_sum += dx;
++        y_sum += dy;
++        max_motion = std::max(max_motion, magnitude);
++        ++finite;
++        moving += magnitude >= 0.01;
++        const auto intensity = [](float value) {
++          return uint32_t(std::sqrt(std::clamp(value / 32.0f, 0.0f, 1.0f)) * 255.0f + 0.5f);
++        };
++        const uint32_t red = intensity(std::max(dx, 0.0f) + std::max(-dy, 0.0f));
++        const uint32_t green = intensity(std::abs(dy));
++        const uint32_t blue = intensity(-dx);
++        preview[y * kWidth + x] = 0xff000000u | (red << 16) | (green << 8) | blue;
++
++        // Compare identical pixels on a grid independently of color availability.
++        if ((x & 15) != 8 || (y & 15) != 8) continue;
++        double depth;
++        if (!read_depth(x, y, depth)) continue;
++        ProjectedPoint point;
++        double expected_x = 0.0, expected_y = 0.0;
++        if (std::isfinite(depth) && depth >= 0.0 && depth <= 1.0 && depth != constants_.depth_clear &&
++            ProjectPoint(transform, x, y, depth, kWidth, kHeight, point, 1e-6) &&
++            std::abs(point.x - x) <= 65504.0 && std::abs(point.y - y) <= 65504.0) {
++          expected_x = point.x - x;
++          expected_y = point.y - y;
++        }
++        const double error = std::hypot(dx - expected_x, dy - expected_y);
++        error_sum += error;
++        max_error = std::max(max_error, error);
++        ++compared;
++        // Account for half-float storage and arithmetic near projective boundaries.
++        outside_tolerance += error > 0.002 + 0.002 * std::hypot(expected_x, expected_y);
++      }
++    }
++    const D3D12_RANGE no_write{};
++    readback_->Unmap(0, &no_write);
++    const double divisor = std::max(1u, finite);
++    REXGPU_INFO("[Majin scene probe] gpu_motion swap={} reference_test={} finite={}/{} moving={} "
++                "mean_dx_px={:.3f} mean_dy_px={:.3f} max_motion_px={:.3f} cpu_compared={} "
++                "cpu_mean_error_px={:.6f} cpu_max_error_px={:.6f} cpu_outside_tolerance={}",
++                frame, reference_test, finite, kWidth * kHeight, moving, x_sum / divisor, y_sum / divisor,
++                max_motion, compared, error_sum / std::max(1u, compared), max_error, outside_tolerance);
++    SavePreview(frame, reference_test, preview);
++  }
++
++ private:
++  struct Constants {
++    uint32_t width = kWidth, height = kHeight, history_valid = 1;
++    float depth_clear;
++    std::array<float, 16> transform;
++    std::array<float, 2> current_jitter_px, jitter_padding;
++    uint32_t depth_bytes, pitch = kWidth, depth_endian, float_depth;
++  } constants_{};
++  static_assert(sizeof(Constants) == 28 * sizeof(uint32_t));
++  static void SavePreview(uint64_t frame, bool reference_test, const std::vector<uint32_t>& preview) {
++    const auto log = REXCVAR_GET(log_file);
++    if (log.empty()) return;
++    const auto log_path = std::filesystem::u8path(log);
++    auto filename = log_path.stem();
++    filename += fmt::format("-motion-{}{}.bmp", frame, reference_test ? "-reference" : "");
++    std::ofstream file(log_path.parent_path() / filename, std::ios::binary);
++    BITMAPFILEHEADER header{};
++    BITMAPINFOHEADER info{};
++    static_assert(sizeof(header) == 14 && sizeof(info) == 40);
++    header.bfType = 0x4d42;
++    header.bfOffBits = sizeof(header) + sizeof(info);
++    header.bfSize = header.bfOffBits + kWidth * kHeight * sizeof(uint32_t);
++    info.biSize = sizeof(info);
++    info.biWidth = kWidth;
++    info.biHeight = -int32_t(kHeight);
++    info.biPlanes = 1;
++    info.biBitCount = 32;
++    info.biCompression = BI_RGB;
++    file.write(reinterpret_cast<const char*>(&header), sizeof(header));
++    file.write(reinterpret_cast<const char*>(&info), sizeof(info));
++    file.write(reinterpret_cast<const char*>(preview.data()), preview.size() * sizeof(uint32_t));
++    file.close();
++    if (!file) {
++      REXGPU_WARN("[Majin scene probe] gpu_motion swap={} preview write failed", frame);
++    } else {
++      REXGPU_INFO("[Majin scene probe] gpu_motion_preview swap={} file={}", frame, filename.string());
++    }
++  }
++
++  static D3D12_RESOURCE_DESC Texture(uint32_t width, uint32_t height, DXGI_FORMAT format) {
++    D3D12_RESOURCE_DESC desc{};
++    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++    desc.Width = width;
++    desc.Height = height;
++    desc.DepthOrArraySize = desc.MipLevels = 1;
++    desc.Format = format;
++    desc.SampleDesc.Count = 1;
++    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++    return desc;
++  }
++
++  static Microsoft::WRL::ComPtr<ID3D12Resource> Allocate(ID3D12Device* device,
++      const D3D12_RESOURCE_DESC& desc, D3D12_RESOURCE_STATES state, bool readback) {
++    Microsoft::WRL::ComPtr<ID3D12Resource> resource;
++    const auto& heap = readback ? ui::d3d12::util::kHeapPropertiesReadback :
++                                 ui::d3d12::util::kHeapPropertiesDefault;
++    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
++                                               IID_PPV_ARGS(&resource)))) resource.Reset();
++    return resource;
++  }
++
++  bool Initialize(ID3D12Device* device) {
++    if (initialized_) return pipeline_ && motion_ && depth_ && readback_;
++    initialized_ = true;
++    if (FAILED(device->CreateRootSignature(0, kMajinCameraMotionTiled, sizeof(kMajinCameraMotionTiled),
++                                           IID_PPV_ARGS(&root_)))) return false;
++    D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline_desc{};
++    pipeline_desc.pRootSignature = root_.Get();
++    pipeline_desc.CS = {kMajinCameraMotionTiled, sizeof(kMajinCameraMotionTiled)};
++    if (FAILED(device->CreateComputePipelineState(&pipeline_desc, IID_PPV_ARGS(&pipeline_)))) return false;
++    const auto motion = Texture(kWidth, kHeight, DXGI_FORMAT_R16G16_FLOAT);
++    const auto depth = Texture(kWidth, kHeight, DXGI_FORMAT_R32_FLOAT);
++    motion_ = Allocate(device, motion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, false);
++    depth_ = Allocate(device, depth, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, false);
++    device->GetCopyableFootprints(&motion, 0, 1, 0, &footprint_, nullptr, nullptr, &readback_bytes_);
++    D3D12_RESOURCE_DESC desc;
++    ui::d3d12::util::FillBufferResourceDesc(desc, readback_bytes_, D3D12_RESOURCE_FLAG_NONE);
++    readback_ = Allocate(device, desc, D3D12_RESOURCE_STATE_COPY_DEST, true);
++    return motion_ && depth_ && readback_;
++  }
++
++  bool initialized_ = false;
++  uint64_t readback_bytes_ = 0;
++  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint_{};
++  Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
++  Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_;
++  Microsoft::WRL::ComPtr<ID3D12Resource> packed_depth_, depth_, motion_, readback_;
++};
++
++class SceneProbe {
++ public:
++  static constexpr uint32_t kWidth = SceneMotionGpu::kWidth, kHeight = SceneMotionGpu::kHeight;
++  static constexpr uint32_t kReadbackCapacity = SceneMotionGpu::kDepthCapacity;
++  SceneProbe(uint64_t start_frame, bool interactive, bool reproject)
++      : start_frame_(start_frame), interval_(reproject ? 1 : (interactive ? 12 : 30)),
++        interactive_(interactive), reproject_(reproject) {}
++
++  bool SamplesCurrentFrame() const {
++    if (!start_frame_ || frame_ < start_frame_) return false;
++    const uint64_t offset = frame_ - start_frame_;
++    return offset < 4 * interval_ && offset % interval_ == 0;
++  }
++
++  static uint32_t ConfiguredLiveHeight() {
++    static const uint32_t height = []() -> uint32_t {
++      const int32_t requested = REXCVAR_GET(majin_fsr_live_height);
++      if (requested != 1080 && requested != 1440) return 0;
++#if defined(MAJIN_HAS_XESS_SR) && defined(MAJIN_HAS_FSR31_PROBE)
++      return uint32_t(requested);
++#else
++      const bool use_xess = REXCVAR_GET(majin_live_xess);
++#ifdef MAJIN_HAS_XESS_SR
++      if (use_xess) return uint32_t(requested);
++#endif
++#ifdef MAJIN_HAS_FSR31_PROBE
++      if (!use_xess) return uint32_t(requested);
++#endif
++      REXGPU_WARN("[Majin {} live] provider was unavailable at build time", use_xess ? "XeSS" : "FSR");
++      return 0;
++#endif
++    }();
++    return height;
++  }
++
++#ifdef MAJIN_HAS_SCENE_UPSCALER
++  static SceneUpscaleSession& LiveUpscaler() {
++    thread_local SceneUpscaleSession live(
++        REXCVAR_GET(majin_upscale_start_off) ? SceneUpscaler::kOff :
++        REXCVAR_GET(majin_live_xess) ? SceneUpscaler::kXeSS : SceneUpscaler::kFsr31);
++    return live;
++  }
++#endif
++
++  static uint32_t LiveHeight() {
++#ifdef MAJIN_HAS_SCENE_UPSCALER
++    const uint32_t height = ConfiguredLiveHeight();
++    return height && LiveUpscaler().mode() != SceneUpscaler::kOff ? height : 0;
++#else
++    return 0;
++#endif
++  }
++
++  static const char* LiveProviderName() {
++#ifdef MAJIN_HAS_SCENE_UPSCALER
++    return LiveUpscaler().mode() == SceneUpscaler::kXeSS ? "XeSS" : "FSR";
++#else
++    return "FSR";
++#endif
++  }
++
++  bool TracksCurrentFrame() const { return LiveHeight() || SamplesCurrentFrame(); }
++
++  void ApplyLiveJitter(const RegisterFile& regs, const Shader& shader, bool depth_write,
++                       draw_util::ViewportInfo& viewport) {
++#ifdef MAJIN_HAS_SCENE_UPSCALER
++    const auto& pass = live_scene_pass_;
++    const auto* upscaler = LiveUpscaler().effect();
++    if (!upscaler || !last_live_swap_ || last_live_swap_ + 1 != frame_ || !pass.depth_resolve ||
++        resolve_count_ >= pass.depth_resolve || !SameViewport(viewport, pass.viewport) ||
++        viewport.xy_extent[0] == 0 || viewport.xy_extent[1] == 0 ||
++        regs.Get<reg::RB_SURFACE_INFO>().surface_pitch != kWidth ||
++        regs.Get<reg::RB_DEPTH_INFO>().depth_base != pass.depth_tile ||
++        regs.Get<reg::RB_COLOR_INFO>().color_base != pass.color_tile) return;
++    const auto vte = regs.Get<reg::PA_CL_VTE_CNTL>();
++    if (!vte.vtx_w0_fmt || vte.vtx_xy_fmt || vte.vtx_z_fmt ||
++        ((shader.constant_register_map().absolute_float_bitmap[1] >> 32) & 15u) != 15u) return;
++    const auto jitter = upscaler->JitterForFrame(frame_);
++    if (jitter[0] == 0.0f && jitter[1] == 0.0f) return;
++    viewport.ndc_offset[0] += 2.0f * jitter[0] / viewport.xy_extent[0];
++    viewport.ndc_offset[1] -= 2.0f * jitter[1] / viewport.xy_extent[1];
++    current_live_jitter_ = jitter;
++    ++jitter_draws_;
++    jitter_depth_writes_ += depth_write;
++#endif
++  }
++
++  void RecordDraw(const SceneDrawLayout& layout, const RegisterFile& regs,
++                  uint32_t texture_mask) {
++    ++draw_count_;
++    // A fetch constant identifies a base page, not the exact texels read.
++    // Attribute each binding to the most recent matching resolve in this frame.
++    const size_t readable_resolves = resolve_count_ <= resolves_.size() ? resolve_count_ : 0;
++    for (; texture_mask; texture_mask &= texture_mask - 1) {
++      const auto fetch = regs.GetTextureFetch(std::countr_zero(texture_mask));
++      if (fetch.type != xenos::FetchConstantType::kTexture || !fetch.base_address)
++        continue;
++      ++texture_bindings_;
++      for (size_t i = readable_resolves; i; --i) {
++        auto& resolve = resolves_[i - 1];
++        if (!resolve.CoversPage(fetch.base_address)) continue;
++        const auto format = static_cast<uint32_t>(fetch.format);
++        if (!resolve.texture_uses) {
++          resolve.first_read_draw = draw_count_;
++          resolve.first_texture_format = format;
++        } else if (resolve.first_texture_format != format) {
++          resolve.multiple_texture_formats = true;
++        }
++        resolve.last_read_draw = draw_count_;
++        ++resolve.texture_uses;
++        ++linked_bindings_;
++        break;
++      }
++    }
++    if (run_count_ && runs_[RunIndex(run_count_ - 1)].layout == layout) {
++      ++runs_[RunIndex(run_count_ - 1)].draw_count;
++      return;
++    }
++    runs_[RunIndex(run_count_++)] = {layout, draw_count_, 1};
++  }
++
++  void RecordResolve(const RegisterFile& regs, uint32_t address, uint32_t length) {
++    const size_t index = resolve_count_++;
++    if (index >= resolves_.size()) return;
++    const auto destination = regs.Get<reg::RB_COPY_DEST_INFO>();
++    const auto extent = regs.Get<reg::RB_COPY_DEST_PITCH>();
++    resolves_[index] = {
++        draw_count_, regs.Get<reg::RB_COPY_CONTROL>().copy_src_select,
++        static_cast<uint32_t>(destination.copy_dest_format), extent.copy_dest_pitch,
++        extent.copy_dest_height, address, length};
++  }
++
++  void RecordViewConstants(const RegisterFile& regs, const Shader& shader,
++                           const draw_util::ViewportInfo& viewport) {
++    const auto& constants = shader.constant_register_map();
++    camera_dynamic_draws_ += constants.float_dynamic_addressing;
++    ++camera_draws_;
++    for (uint32_t slot = LiveHeight() ? 96 : 0; slot < (LiveHeight() ? 97 : 253); ++slot) {
++      bool used = true;
++      for (uint32_t row = slot; row < slot + 4; ++row) {
++        used &= (constants.absolute_float_bitmap[row >> 6] >> (row & 63)) & 1;
++      }
++      if (!used) continue;
++      std::array<float, 16> values;
++      uint64_t hash = 14695981039346656037ull;
++      bool finite = true;
++      for (size_t i = 0; i < values.size(); ++i) {
++        const uint32_t word = regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 4 * slot + i];
++        values[i] = std::bit_cast<float>(word);
++        finite &= std::isfinite(values[i]);
++        hash = (hash ^ word) * 1099511628211ull;
++      }
++      if (!finite) continue;
++      const uint64_t key = (uint64_t(slot) << 56) | (hash & 0x00FFFFFFFFFFFFFFull);
++      if (reproject_ && slot == 96) RecordPositionDraw(regs, shader, viewport, hash);
++      auto found = camera_constants_.find(key);
++      if (found == camera_constants_.end()) {
++        if (camera_constants_.size() >= 8192) {
++          ++camera_omitted_;
++          continue;
++        }
++        if (!IsInvertible(values)) continue;
++        found = camera_constants_.emplace(key, ViewConstants{shader.ucode_data_hash()}).first;
++        if (reproject_ && slot == 96) found->second.values = values;
++      }
++      auto& candidate = found->second;
++      ++candidate.draws;
++      candidate.shared |= candidate.shader != shader.ucode_data_hash();
++    }
++  }
++
++  bool IsAlignmentCandidate(const RegisterFile& regs) const {
++    const auto extent = regs.Get<reg::RB_COPY_DEST_PITCH>();
++    const auto source = regs.Get<reg::RB_COPY_CONTROL>().copy_src_select;
++    if (WantsSceneColor() && source == 0 && extent.copy_dest_pitch == kWidth &&
++        extent.copy_dest_height == kHeight) return true;
++    if (reproject_ && resolve_count_ < 53 && source == 4 &&
++        extent.copy_dest_pitch == kWidth && extent.copy_dest_height == kHeight) return true;
++    // Color comparisons still use the previously observed passes.
++    return (frame_ == start_frame_ || reproject_) &&
++           (resolve_count_ == 15 || resolve_count_ == 53 || resolve_count_ == 56);
++  }
++
++  bool WantsReprojectionSurface(const draw_util::ResolveInfo& geometry) const {
++    if (!reproject_) return false;
++    if (!geometry.IsCopyingDepth()) return resolve_count_ == 53;
++    const auto& coords = geometry.coordinate_info;
++    return resolve_count_ < 53 && geometry.depth_edram_info.msaa_samples == xenos::MsaaSamples::k1X &&
++           !coords.edram_offset_x_div_8 && !coords.edram_offset_y_div_8;
++  }
++
++  bool WantsColorComparison() const {
++    return frame_ == start_frame_ && REXCVAR_GET(majin_scene_probe_compare);
++  }
++
++  bool WantsSceneColor() const {
++    return LiveHeight() || (SamplesCurrentFrame() && (WantsColorComparison() || WantsFsrPreview()));
++  }
++
++  static bool WantsFsrPreview() {
++    static const bool enabled = REXCVAR_GET(majin_scene_probe_fsr31);
++    return enabled;
++  }
++
++  void SaveReprojectionSurface(const uint8_t* pixels, uint32_t length,
++                               xenos::Endian endian, bool depth, bool float_depth,
++                               uint32_t edram_base) {
++    auto& destination = depth ? reproject_current_.depth : reproject_current_.color;
++    destination.assign(pixels, pixels + length);
++    if (depth) {
++      reproject_current_.depth_endian = endian;
++      reproject_current_.float_depth = float_depth;
++      reproject_current_.depth_tile = edram_base;
++      // A newer compatible surface supersedes the earlier depth passes.
++      reproject_current_.depth_resolve = resolve_count_;
++    } else {
++      reproject_current_.color_endian = endian;
++      reproject_current_.color_tile = edram_base;
++    }
++  }
++
++  void CaptureGpuDepth(D3D12CommandProcessor& processor, ID3D12Resource* shared_memory,
++                       uint32_t address, uint32_t length, xenos::Endian endian, bool is_float) {
++    if (!REXCVAR_GET(majin_scene_probe_gpu_motion)) return;
++    gpu_depth_resolve_ = gpu_motion_.CopyDepth(processor, shared_memory, address, length, endian, is_float)
++                             ? resolve_count_ : 0;
++  }
++
++  void CaptureLiveDepth(D3D12CommandProcessor& processor, ID3D12Resource* source,
++                        uint32_t address, uint32_t length, xenos::Endian endian,
++                        bool float_depth, uint32_t depth_tile) {
++    if (!float_depth) return;
++    CaptureGpuDepth(processor, source, address, length, endian, float_depth);
++    reproject_current_.depth_resolve = gpu_depth_resolve_;
++    reproject_current_.depth_tile = depth_tile;
++  }
++
++  bool RecordGpuMotion(D3D12CommandProcessor& processor) {
++    if (!gpu_motion_frame_) return false;
++    if (LiveHeight() && !live_color_ready_) return false;
++    if (gpu_motion_.Record(processor, gpu_projection_, !LiveHeight(),
++                           completed_live_jitter_)) return true;
++    if (LiveHeight()) live_status_ = "motion_dispatch_failed";
++    REXGPU_WARN("[Majin scene probe] gpu_motion swap={} dispatch unavailable", gpu_motion_frame_);
++    return false;
++  }
++
++  void ReportGpuMotion() const {
++    gpu_motion_.Report(gpu_motion_frame_, gpu_projection_, gpu_reference_test_,
++                       [&](uint32_t x, uint32_t y, double& value) {
++      uint32_t word;
++      const auto& frame = reproject_previous_;
++      if (!ReadWord(frame.depth, x, y, frame.depth_endian, word)) return false;
++      value = DecodeDepth(word, frame.float_depth, 0.5);
++      return true;
++    });
++  }
++
++  void ReportAlignment(const draw_util::ResolveInfo& geometry) const {
++    const auto& coordinates = geometry.coordinate_info;
++    const auto& destination = geometry.copy_dest_coordinate_info;
++    const auto& edram = geometry.IsCopyingDepth() ? geometry.depth_edram_info :
++                                                  geometry.color_edram_info;
++    REXGPU_INFO(
++        "[Majin scene probe] alignment swap={} resolve={} depth={} extent={}x{} "
++        "origin_in_edram_tile={}x{} origin_in_destination_tile={}x{} "
++        "destination_stride={} encoded_msaa={} source_format={} edram_base={}",
++        frame_, resolve_count_, geometry.IsCopyingDepth(), coordinates.width_div_8 * 8,
++        geometry.height_div_8 * 8, coordinates.edram_offset_x_div_8 * 8,
++        coordinates.edram_offset_y_div_8 * 8, destination.offset_x_div_8 * 8,
++        destination.offset_y_div_8 * 8, destination.pitch_aligned_div_32 * 32,
++        static_cast<uint32_t>(edram.msaa_samples), edram.format, edram.base_tiles);
++  }
++
++  ID3D12Resource* RequestColorReadback(ID3D12Device* device) {
++    if (!color_readback_) {
++      D3D12_RESOURCE_DESC desc;
++      ui::d3d12::util::FillBufferResourceDesc(desc, kReadbackCapacity,
++                                             D3D12_RESOURCE_FLAG_NONE);
++      if (FAILED(device->CreateCommittedResource(
++              &ui::d3d12::util::kHeapPropertiesReadback, D3D12_HEAP_FLAG_NONE,
++              &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
++              IID_PPV_ARGS(color_readback_.ReleaseAndGetAddressOf())))) {
++        REXGPU_WARN("[Majin scene probe] Unable to allocate the color comparison buffer");
++      }
++    }
++    return color_readback_.Get();
++  }
++
++  void CaptureColorCandidate(D3D12CommandProcessor& processor, ID3D12Resource* source,
++                             uint32_t address, uint32_t length, uint32_t layout) {
++    if (LiveHeight()) {
++#ifdef MAJIN_HAS_SCENE_UPSCALER
++      if (!live_color_buffer_) {
++        D3D12_RESOURCE_DESC desc;
++        ui::d3d12::util::FillBufferResourceDesc(desc, kReadbackCapacity * color_candidates_.size(),
++                                               D3D12_RESOURCE_FLAG_NONE);
++        auto* device = processor.GetD3D12Provider().GetDevice();
++        if (FAILED(device->CreateCommittedResource(&ui::d3d12::util::kHeapPropertiesDefault,
++                                                   D3D12_HEAP_FLAG_NONE, &desc,
++                                                   D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
++                                                   IID_PPV_ARGS(&live_color_buffer_)))) return;
++      }
++      StoreColorCandidate(processor, live_color_buffer_.Get(), source, address, length, layout);
++#endif
++      return;
++    }
++    if (!color_candidates_readback_) {
++      D3D12_RESOURCE_DESC desc;
++      ui::d3d12::util::FillBufferResourceDesc(desc, kReadbackCapacity * color_candidates_.size(),
++                                             D3D12_RESOURCE_FLAG_NONE);
++      auto* device = processor.GetD3D12Provider().GetDevice();
++      if (FAILED(device->CreateCommittedResource(&ui::d3d12::util::kHeapPropertiesReadback,
++                                                 D3D12_HEAP_FLAG_NONE, &desc,
++                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
++                                                 IID_PPV_ARGS(&color_candidates_readback_)))) return;
++    }
++    StoreColorCandidate(processor, color_candidates_readback_.Get(), source, address, length, layout);
++  }
++
++  void StoreColorCandidate(D3D12CommandProcessor& processor, ID3D12Resource* target,
++                           ID3D12Resource* source, uint32_t address, uint32_t length, uint32_t layout) {
++    const size_t slot = color_candidate_count_++ % color_candidates_.size();
++    processor.GetDeferredCommandList().D3DCopyBufferRegion(target, slot * kReadbackCapacity,
++                                                          source, address, length);
++    color_candidates_[slot] = {resolve_count_, processor.GetCurrentSubmission(), length, layout};
++  }
++
++  struct SceneColorMatch {
++    std::array<size_t, 6> tail{};
++    size_t scene = 0, final = 0;
++    std::string_view issue;
++    bool hud_overlay = false;
++    bool usa_presentation = false;
++
++    explicit operator bool() const { return issue.empty(); }
++  };
++
++  SceneColorMatch FindSceneColor(uint32_t presented_page) const {
++    SceneColorMatch match;
++    if (!presented_page || resolve_count_ > resolves_.size()) {
++      match.issue = !presented_page ? "no_swap_texture_page" : "resolve_limit";
++      return match;
++    }
++    auto& tail = match.tail;
++    size_t next = tail.size();
++    for (size_t i = resolve_count_; i && next; --i) {
++      const auto& resolve = resolves_[i - 1];
++      if (!resolve.source && resolve.pitch == kWidth && resolve.height == kHeight &&
++          resolve.format == uint32_t(xenos::ColorFormat::k_8_8_8_8) && resolve.CoversPage(presented_page)) {
++        tail[--next] = i;
++      }
++    }
++    if (next > 1) {
++      match.issue = "too_few_matching_resolves";
++      return match;
++    }
++    if (LiveHeight() && !next) {
++      std::array<FsrResolveMarker, 6> markers;
++      for (size_t index = 0; index < markers.size(); ++index) {
++        const auto& resolve = resolves_[tail[index] - 1];
++        markers[index] = {resolve.after_draw, resolve.texture_uses,
++                          resolve.first_read_draw, resolve.last_read_draw};
++      }
++      if (MatchesPalHudOverlay(markers)) {
++        match.scene = tail[1];
++        match.final = tail[5];
++        match.hud_overlay = true;
++        return match;
++      }
++    }
++#ifdef MAJIN_FSR_USA_RUNTIME
++    if (LiveHeight()) {
++      std::array<FsrResolveMarker, 5> markers;
++      for (size_t index = 0; index < markers.size(); ++index) {
++        const auto& resolve = resolves_[tail[index + 1] - 1];
++        markers[index] = {resolve.after_draw, resolve.texture_uses,
++                          resolve.first_read_draw, resolve.last_read_draw};
++      }
++      if (MatchesUsaHudPresentation(markers, draw_count_)) {
++        match.scene = tail[2];
++        match.final = tail[5];
++        match.usa_presentation = true;
++        return match;
++      }
++    }
++#endif
++    if (resolves_[tail[1] - 1].texture_uses != 1) {
++      match.issue = "scene_anchor_texture_reads";
++      return match;
++    }
++    for (size_t i = 2; i < tail.size(); ++i) {
++      if (resolves_[tail[i] - 1].texture_uses) {
++        match.issue = "presentation_resolve_reused_as_texture";
++        return match;
++      }
++    }
++    const auto draws = [&](size_t i) { return resolves_[tail[i + 1] - 1].after_draw; };
++    const auto hud_gap = draws(2) - draws(1);
++    // The HUD can add draws for a visible or fading bar. Keep the surrounding
++    // scene and presentation markers while allowing that pass to vary.
++    const bool hud_pass = LiveHeight() ? (hud_gap >= 24 && hud_gap <= 96) :
++                                        (hud_gap == 24 || hud_gap == 29);
++    if (draws(1) - draws(0) != 4) {
++      match.issue = "scene_anchor_draw_gap";
++    } else if (!hud_pass) {
++      match.issue = "hud_draw_gap";
++    } else if (draws(3) <= draws(2) || draws(4) - draws(3) != 1) {
++      match.issue = "presentation_draw_gap";
++    } else {
++      match.scene = tail[2];
++      match.final = tail[5];
++    }
++    return match;
++  }
++
++  uint64_t ColorComparisonSubmission(uint32_t presented_page) const {
++    const auto match = FindSceneColor(presented_page);
++    if (!match) return 0;
++    const auto a = CandidateSlot(match.scene), b = CandidateSlot(match.final);
++    if (a == color_candidates_.size() || b == color_candidates_.size() ||
++        color_candidates_[a].length != color_candidates_[b].length ||
++        color_candidates_[a].layout != color_candidates_[b].layout) return 0;
++    return color_candidates_[(color_candidate_count_ - 1) % color_candidates_.size()].submission;
++  }
++
++  void ReportSceneColor(uint32_t presented_page) {
++    if (!ColorComparisonSubmission(presented_page)) return;
++    const auto match = FindSceneColor(presented_page);
++    const auto scene = match.scene, final = match.final;
++    const auto first_slot = CandidateSlot(scene), final_slot = CandidateSlot(final);
++    const auto length = color_candidates_[first_slot].length;
++    const D3D12_RANGE range{0, kReadbackCapacity * color_candidates_.size()};
++    void* mapped = nullptr;
++    if (FAILED(color_candidates_readback_->Map(0, &range, &mapped))) return;
++    const auto* first = static_cast<const uint8_t*>(mapped) + kReadbackCapacity * first_slot;
++    const auto* last = static_cast<const uint8_t*>(mapped) + kReadbackCapacity * final_slot;
++    REXGPU_INFO("[Majin scene probe] scene_color swap={} candidate_resolve={} final_resolve={}",
++                frame_, scene, final);
++    if (WantsColorComparison()) CompareColor(first, last, length);
++#ifdef MAJIN_HAS_FSR31_PROBE
++    if (WantsFsrPreview()) {
++      reg::RB_COPY_DEST_INFO layout{};
++      layout.value = color_candidates_[first_slot].layout;
++      DecodeFsrColor(first, length, layout);
++    }
++#endif
++    const D3D12_RANGE no_write{};
++    color_candidates_readback_->Unmap(0, &no_write);
++  }
++
++  void RunFsrPreview(D3D12CommandProcessor& processor) {
++    if (!WantsFsrPreview()) return;
++#ifdef MAJIN_HAS_FSR31_PROBE
++    if (gpu_reference_test_ || fsr_color_frame_ != gpu_motion_frame_) {
++      REXGPU_INFO("[Majin scene probe] fsr31 swap={} no matching real scene color", gpu_motion_frame_);
++      return;
++    }
++    const auto log = REXCVAR_GET(log_file);
++    if (log.empty()) return;
++    if (!fsr_preview_) fsr_preview_ = std::make_unique<Fsr31ScenePreview>();
++    const auto& provider = processor.GetD3D12Provider();
++    fsr_preview_->Run(provider.GetDevice(), provider.GetDirectQueue(), gpu_motion_frame_,
++                      fsr_color_.data(), gpu_motion_.depth(), gpu_motion_.motion(),
++                      std::filesystem::u8path(log));
++#else
++    REXGPU_WARN("[Majin scene probe] fsr31 headers were unavailable when building the diagnostic");
++#endif
++  }
++
++  void ShutdownUpscaling() {
++#ifdef MAJIN_HAS_FSR31_PROBE
++    fsr_preview_.reset();
++    fsr_color_frame_ = 0;
++#endif
++#ifdef MAJIN_HAS_SCENE_UPSCALER
++    if (ConfiguredLiveHeight()) LiveUpscaler().Release();
++    live_color_buffer_.Reset();
++#endif
++  }
++
++#if defined(MAJIN_HAS_FSR31_PROBE) && defined(MAJIN_HAS_XESS_SR)
++  template <typename WaitForQueue>
++  void PollLiveMode(ID3D12Device* device, WaitForQueue wait_for_queue) {
++    const uint32_t height = ConfiguredLiveHeight();
++    if (!height) return;
++    thread_local SceneUpscaleControl control(std::filesystem::u8path(REXCVAR_GET(majin_upscale_control_file)));
++    const auto request = control.Poll();
++    if (!request) return;
++    auto& live = LiveUpscaler();
++    const auto previous = live.mode();
++    const bool restart = previous != request->mode ||
++        (previous != SceneUpscaler::kOff && (!live.effect() || live.effect()->failed()));
++    const auto result = live.Switch(request->mode, device, height * 16 / 9, height, wait_for_queue);
++    if (result == "applied" && restart) {
++      reproject_current_ = {};
++      reproject_previous_ = {};
++      live_scene_pass_ = {};
++      next_live_scene_pass_ = {};
++      current_live_jitter_ = {};
++      completed_live_jitter_ = {};
++      last_live_swap_ = 0;
++      last_live_status_ = {};
++      live_presented_ = 0;
++      live_overlay_frames_ = 0;
++      last_overlay_swap_ = 0;
++      if (request->mode == SceneUpscaler::kOff) {
++        live_colors_ = {};
++        live_color_buffer_.Reset();
++      }
++    }
++    control.Reply(request->sequence, live.mode(), result);
++    REXGPU_INFO("[Majin upscaling] live change frame={} request={} previous={} selected={} result={}",
++                frame_, UpscalerKey(request->mode), UpscalerKey(previous), UpscalerKey(live.mode()), result);
++  }
++#endif
++
++  void PrepareLiveColor(uint32_t presented_page, bool eligible) {
++    live_color_ready_ = false;
++    live_hud_overlay_ = false;
++    live_usa_presentation_ = false;
++    live_status_ = eligible ? "scene_color_unmatched" : "output_incompatible";
++#ifdef MAJIN_HAS_SCENE_UPSCALER
++    const auto match = FindSceneColor(presented_page);
++    const auto before = CandidateSlot(match.scene), after = CandidateSlot(match.final);
++    std::string_view issue = match.issue;
++    if (!eligible) {
++      issue = "output_incompatible";
++    } else if (match && (!live_color_buffer_ || before == color_candidates_.size() ||
++                         after == color_candidates_.size())) {
++      issue = "color_snapshot_missing";
++    } else if (match && (color_candidates_[before].length != color_candidates_[after].length ||
++                        color_candidates_[before].layout != color_candidates_[after].layout)) {
++      issue = "color_snapshot_layout_differs";
++    }
++    if (!issue.empty()) {
++      TraceLiveColor(presented_page, match, issue);
++      return;
++    }
++    if (REXCVAR_GET(majin_fsr_trace_color) && (!last_live_swap_ || frame_ != last_live_swap_ + 1) &&
++        !live_reference_logged_) {
++      TraceLiveColor(presented_page, match, "reference");
++      live_reference_logged_ = true;
++    }
++    const auto& a = color_candidates_[before];
++    const auto& b = color_candidates_[after];
++    live_colors_ = {live_color_buffer_.Get(), uint32_t(before * kReadbackCapacity),
++                    uint32_t(after * kReadbackCapacity), a.length, b.length, a.layout};
++    live_color_ready_ = true;
++    live_hud_overlay_ = match.hud_overlay;
++    live_usa_presentation_ = match.usa_presentation;
++    live_status_ = "camera_motion_unavailable";
++#endif
++  }
++
++  void TraceLiveColor(uint32_t presented_page, const SceneColorMatch& match,
++                      std::string_view reason) {
++    const bool requested = SamplesCurrentFrame() && frame_ == start_frame_;
++    const uint64_t since_active = last_live_swap_ ? frame_ - last_live_swap_ : 0;
++    const bool brief_miss = since_active == 1 || since_active == 4 || since_active == 9;
++    if (!requested && (!REXCVAR_GET(majin_fsr_trace_color) ||
++                       (reason != "reference" && (!brief_miss || live_color_traces_ >= 18)))) return;
++    ++live_color_traces_;
++    const size_t kept = std::min(resolve_count_, resolves_.size());
++    REXGPU_INFO("[Majin {} live] color_trace frame={} reason={} after_active={} depth_copy={} "
++                "copies={} resolves={} last_draw={}",
++                LiveProviderName(), frame_, reason, since_active, gpu_depth_resolve_, color_candidate_count_,
++                resolve_count_, draw_count_);
++    for (size_t i = kept > 16 ? kept - 16 : 0; i < kept; ++i) {
++      const auto& resolve = resolves_[i];
++      const auto slot = CandidateSlot(i + 1);
++      REXGPU_INFO("[Majin {} live] tail resolve={} draw={} type={} format={} size={}x{} "
++                  "overlaps={} reads={} first_read={} last_read={} packed={} bytes={} anchor={}",
++                  LiveProviderName(), i + 1, resolve.after_draw, resolve.source, resolve.format, resolve.pitch,
++                  resolve.height, resolve.CoversPage(presented_page), resolve.texture_uses,
++                  resolve.first_read_draw, resolve.last_read_draw, slot < color_candidates_.size(),
++                  resolve.length, std::ranges::find(match.tail, i + 1) != match.tail.end());
++    }
++  }
++
++  ID3D12Resource* RunLiveUpscaling(D3D12CommandProcessor& processor) {
++#ifdef MAJIN_HAS_SCENE_UPSCALER
++    if (!live_color_ready_) return nullptr;
++    auto& upscaler = LiveUpscaler().GetOrCreate();
++    const uint32_t height = LiveHeight(), width = height * 16 / 9;
++    const bool f10_capture = start_frame_ && gpu_motion_frame_ >= start_frame_ &&
++                      gpu_motion_frame_ - start_frame_ < 4 && last_live_capture_ != capture_;
++    const bool trace_color = REXCVAR_GET(majin_fsr_trace_color);
++    const bool overlay_capture = live_hud_overlay_ && !live_overlay_captured_ && trace_color;
++    const bool usa_capture = live_usa_presentation_ && !live_usa_presentation_captured_ && trace_color;
++    auto* result = upscaler.Render(processor, live_colors_, gpu_motion_.depth(),
++                                          gpu_motion_.motion(), gpu_motion_frame_, width, height,
++                                          f10_capture || overlay_capture || usa_capture,
++                                          completed_live_jitter_);
++    live_status_ = result ? "active" : "upscaler_or_queue_unavailable";
++    if (result) {
++      last_live_swap_ = gpu_motion_frame_;
++      live_scene_pass_ = next_live_scene_pass_;
++      ++live_presented_;
++      if (f10_capture) last_live_capture_ = capture_;
++      if (live_hud_overlay_ && gpu_motion_frame_ != last_overlay_swap_ + 1) {
++        REXGPU_INFO("[Majin {} live] hud_overlay_active frame={} pre_hud_preserved=true",
++                    LiveProviderName(), gpu_motion_frame_);
++      }
++      if (live_hud_overlay_) {
++        last_overlay_swap_ = gpu_motion_frame_;
++        ++live_overlay_frames_;
++      }
++      if (overlay_capture) live_overlay_captured_ = true;
++      if (usa_capture) {
++        REXGPU_INFO("[Majin {} live] usa_presentation_active frame={} pre_hud_preserved=true",
++                    LiveProviderName(), gpu_motion_frame_);
++        live_usa_presentation_captured_ = true;
++      }
++      if (live_presented_ == 1 || live_presented_ % 120 == 0) {
++        REXGPU_INFO("[Majin {} live] presenting={}x{} frame={} upscaled_frames={} overlay_frames={}",
++                    LiveProviderName(), width, height, gpu_motion_frame_, live_presented_, live_overlay_frames_);
++      }
++    }
++    return result;
++#else
++    return nullptr;
++#endif
++  }
++
++  void ReportLiveOutcome() {
++    const uint64_t swap = frame_ - 1;
++    if (completed_live_sample_) {
++      REXGPU_INFO("[Majin {} live] outcome frame={} status={} jitter_px={:.5f},{:.5f} "
++                  "jittered_draws={} jittered_depth_draws={}",
++                  LiveProviderName(), swap, live_status_, completed_live_jitter_[0], completed_live_jitter_[1],
++                  completed_jitter_draws_, completed_jitter_depth_writes_);
++    }
++    if (live_status_ != last_live_status_) {
++      if (!last_live_status_.empty() && swap - live_status_start_ >= 2) {
++        REXGPU_INFO("[Majin {} live] span first={} last={} frames={} status={} next={}",
++                    LiveProviderName(), live_status_start_, swap - 1, swap - live_status_start_, last_live_status_, live_status_);
++      }
++      last_live_status_ = live_status_;
++      live_status_start_ = swap;
++    }
++  }
++
++  void ReportLiveSubmissionFailure() { live_status_ = "submission_unavailable"; }
++
++#ifdef MAJIN_HAS_FSR31_PROBE
++  void DecodeFsrColor(const uint8_t* source, uint32_t length, reg::RB_COPY_DEST_INFO layout) {
++    fsr_color_frame_ = 0;
++    fsr_color_.resize(size_t(kWidth) * kHeight);
++    for (uint32_t y = 0; y < kHeight; ++y) {
++      for (uint32_t x = 0; x < kWidth; ++x) {
++        const int32_t offset = texture_util::GetTiledOffset2D(x, y, kWidth, 2);
++        uint32_t word;
++        if (offset < 0 || uint64_t(offset) + sizeof(word) > length) return;
++        std::memcpy(&word, source + offset, sizeof(word));
++        word = xenos::GpuSwap(word, static_cast<xenos::Endian>(layout.copy_dest_endian));
++        if (layout.copy_dest_swap) {
++          word = (word & 0xff00ff00u) | ((word & 0xffu) << 16) | ((word >> 16) & 0xffu);
++        }
++        fsr_color_[y * kWidth + x] = word;
++      }
++    }
++    fsr_color_frame_ = frame_;
++  }
++#endif
++
++  void CompareColor(const uint8_t* before, const uint8_t* after, uint32_t length) const {
++    uint32_t changes = 0;
++    uint32_t left = kWidth, top = kHeight, right = 0, bottom = 0;
++    std::array<uint32_t, 16> grid{};
++    for (uint32_t y = 0; y < kHeight; ++y) {
++      for (uint32_t x = 0; x < kWidth; ++x) {
++        const int32_t offset = texture_util::GetTiledOffset2D(x, y, kWidth, 2);
++        if (offset < 0 || uint64_t(offset) + 4 > length) {
++          REXGPU_WARN("[Majin scene probe] Color offset exceeded the resolve footprint");
++          return;
++        }
++        if (std::memcmp(before + offset, after + offset, 4) == 0) continue;
++        ++changes;
++        ++grid[(y * 4 / kHeight) * 4 + x * 4 / kWidth];
++        left = std::min(left, x);
++        top = std::min(top, y);
++        right = std::max(right, x + 1);
++        bottom = std::max(bottom, y + 1);
++      }
++    }
++    REXGPU_INFO("[Majin scene probe] color_compare swap={} changed_pixels={}/{} bounds={},{},{},{}",
++                frame_, changes, kWidth * kHeight, changes ? left : 0, changes ? top : 0,
++                right, bottom);
++    for (size_t row = 0; row < 4; ++row) {
++      const auto first = row * 4;
++      REXGPU_INFO("[Majin scene probe] color_compare swap={} grid_row={} counts={}/{}/{}/{}",
++                  frame_, row, grid[first], grid[first + 1], grid[first + 2], grid[first + 3]);
++    }
++  }
++
++  bool FinishFrame(uint32_t width, uint32_t height, bool host_targets,
++                   uint32_t presented_page) {
++    gpu_motion_frame_ = 0;
++    gpu_reference_test_ = false;
++    const bool sampled = SamplesCurrentFrame();
++    if (sampled && !LiveHeight()) {
++      REXGPU_INFO(
++          "[Majin scene probe] capture={} swap={} size={}x{} host_targets={} draws={} layout_runs={} omitted={}",
++          capture_, frame_, width, height, host_targets, draw_count_, run_count_,
++          run_count_ > runs_.size() ? run_count_ - runs_.size() : 0);
++      for (size_t i = 0; i < run_count_; ++i) {
++        // Retain both the early scene and late composition draws.
++        if (i == kRunsPerEnd && run_count_ > runs_.size()) {
++          i = run_count_ - kRunsPerEnd;
++        }
++        const auto& run = runs_[RunIndex(i)];
++        const auto& layout = run.layout;
++        REXGPU_INFO(
++            "[Majin scene probe] swap={} draw={} count={} targets={:02X} write_mask={:04X} "
++            "depth_write={} pitch={} scissor_end={}x{} depth_format={} color_formats={}/{}/{}/{}",
++            frame_, run.first_draw, run.draw_count, layout.render_target_bits,
++            layout.color_write_mask, layout.depth_writes, layout.pitch, layout.scissor_right,
++            layout.scissor_bottom, layout.formats[0], layout.formats[1], layout.formats[2],
++            layout.formats[3], layout.formats[4]);
++      }
++      const size_t kept = std::min(resolve_count_, resolves_.size());
++      REXGPU_INFO(
++          "[Majin scene probe] swap={} resolves={} omitted_resolves={} texture_bindings={} "
++          "linked_bindings={}",
++          frame_, resolve_count_, resolve_count_ - kept, texture_bindings_, linked_bindings_);
++      for (size_t i = 0; i < kept; ++i) {
++        const auto& resolve = resolves_[i];
++        REXGPU_INFO(
++            "[Majin scene probe] swap={} resolve={} resolve_after_draw={} source={} format={} "
++            "destination_pitch={} destination_height={} bytes={} overlaps_present_page={} "
++            "texture_uses={} first_read_draw={} last_read_draw={} first_texture_format={} "
++            "multiple_texture_formats={}",
++            frame_, i + 1, resolve.after_draw, resolve.source, resolve.format, resolve.pitch,
++            resolve.height, resolve.length, resolve.CoversPage(presented_page),
++            resolve.texture_uses, resolve.first_read_draw, resolve.last_read_draw,
++            resolve.first_texture_format, resolve.multiple_texture_formats);
++      }
++      ReportViewConstants();
++      if (reproject_) {
++        ReportPositionDraws();
++        ReportReprojection();
++      }
++    }
++    if (LiveHeight()) {
++      const bool previous_projection = reproject_previous_.viewport_matrix_valid;
++      ReportReprojection();
++      completed_live_sample_ = sampled;
++      completed_live_jitter_ = current_live_jitter_;
++      completed_jitter_draws_ = jitter_draws_;
++      completed_jitter_depth_writes_ = jitter_depth_writes_;
++      current_live_jitter_ = {};
++      jitter_draws_ = jitter_depth_writes_ = 0;
++      if (live_color_ready_) {
++        live_status_ = !gpu_depth_resolve_ ? "scene_depth_missing" :
++                       !reproject_previous_.viewport_matrix_valid ? "scene_camera_unmatched" :
++                       !previous_projection ? "waiting_for_camera_history" :
++                       gpu_motion_frame_ ? "motion_ready" : "camera_reprojection_unavailable";
++      }
++      if (sampled) {
++        REXGPU_INFO("[Majin {} live] sample frame={} color_match={} camera_motion={}",
++                    LiveProviderName(), frame_, live_color_ready_, gpu_motion_frame_ != 0);
++      }
++    }
++    ++frame_;
++    draw_count_ = 0;
++    run_count_ = 0;
++    resolve_count_ = 0;
++    texture_bindings_ = 0;
++    linked_bindings_ = 0;
++    color_candidate_count_ = 0;
++    color_candidates_ = {};
++    camera_constants_.clear();
++    camera_draws_ = 0;
++    camera_dynamic_draws_ = 0;
++    camera_omitted_ = 0;
++    position_draws_.clear();
++    position_omitted_ = 0;
++    gpu_depth_resolve_ = 0;
++    if (interactive_) PollCaptureKey();
++    return sampled;
++  }
++
++ private:
++  struct ColorCandidate {
++    size_t resolve;
++    uint64_t submission;
++    uint32_t length, layout;
++  };
++
++  size_t CandidateSlot(size_t resolve) const {
++    for (size_t i = 0; i < color_candidates_.size(); ++i) {
++      if (color_candidates_[i].resolve == resolve) return i;
++    }
++    return color_candidates_.size();
++  }
++
++  static constexpr size_t kRunsPerEnd = 64;
++  static size_t RunIndex(size_t index) {
++    if (index < kRunsPerEnd) return index;
++    return kRunsPerEnd + (index - kRunsPerEnd) % kRunsPerEnd;
++  }
++
++  struct DrawRun {
++    SceneDrawLayout layout{};
++    uint32_t first_draw = 0;
++    uint32_t draw_count = 0;
++  };
++
++  struct ViewConstants {
++    uint64_t shader;
++    uint32_t draws = 0;
++    bool shared = false;
++    std::array<float, 16> values{};
++  };
++
++  struct PositionDraw {
++    uint64_t shader, matrix_hash;
++    uint32_t first_draw, last_draw, draws, vte;
++    uint32_t depth_tile, rt0_tile;
++    float c100_x;
++    draw_util::ViewportInfo viewport;
++    size_t resolves_before_draw;
++  };
++
++  static bool SameViewport(const draw_util::ViewportInfo& a, const draw_util::ViewportInfo& b) {
++    return a.z_min == b.z_min && a.z_max == b.z_max &&
++           std::ranges::equal(a.xy_offset, b.xy_offset) && std::ranges::equal(a.xy_extent, b.xy_extent) &&
++           std::ranges::equal(a.ndc_scale, b.ndc_scale) && std::ranges::equal(a.ndc_offset, b.ndc_offset);
++  }
++
++  void RecordPositionDraw(const RegisterFile& regs, const Shader& shader,
++                          const draw_util::ViewportInfo& viewport, uint64_t matrix_hash) {
++    const uint64_t shader_hash = shader.ucode_data_hash();
++    const uint32_t vte = regs[reg::PA_CL_VTE_CNTL::register_index];
++    const float bias = std::bit_cast<float>(regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 4 * 100]);
++    const uint32_t depth_tile = regs.Get<reg::RB_DEPTH_INFO>().depth_base;
++    const uint32_t rt0_tile = regs.Get<reg::RB_COLOR_INFO>().color_base;
++    auto group = std::find_if(position_draws_.begin(), position_draws_.end(),
++                              [&](const PositionDraw& draw) {
++      return draw.shader == shader_hash && draw.matrix_hash == matrix_hash && draw.vte == vte &&
++             draw.depth_tile == depth_tile && draw.rt0_tile == rt0_tile &&
++             std::bit_cast<uint32_t>(draw.c100_x) == std::bit_cast<uint32_t>(bias) &&
++             draw.resolves_before_draw == resolve_count_ && SameViewport(draw.viewport, viewport);
++    });
++    if (group != position_draws_.end()) {
++      group->last_draw = draw_count_;
++      ++group->draws;
++    } else if (position_draws_.size() < 64) {
++      position_draws_.push_back({shader_hash, matrix_hash, draw_count_, draw_count_, 1, vte,
++                                 depth_tile, rt0_tile, bias, viewport, resolve_count_});
++    } else {
++      ++position_omitted_;
++    }
++  }
++
++  void ReportPositionDraws() const {
++    REXGPU_INFO("[Majin scene probe] position_draws swap={} groups={} omitted_draws={}",
++                frame_, position_draws_.size(), position_omitted_);
++    for (const auto& draw : position_draws_) {
++      const auto& v = draw.viewport;
++      REXGPU_INFO("[Majin scene probe] position_draw swap={} vs={:016X} matrix={:014X} "
++                  "draws={} first={} last={} before_depth_copy={} vte={:08X} c100_x={} "
++                  "depth_tile={} rt0_tile={} "
++                  "viewport={},{}+{}x{} depth_range={},{} ndc_scale={},{},{} ndc_offset={},{},{}",
++                  frame_, draw.shader, draw.matrix_hash & 0x00FFFFFFFFFFFFFFull, draw.draws,
++                  draw.first_draw, draw.last_draw,
++                  draw.resolves_before_draw < reproject_current_.depth_resolve, draw.vte, draw.c100_x,
++                  draw.depth_tile, draw.rt0_tile,
++                  v.xy_offset[0], v.xy_offset[1], v.xy_extent[0], v.xy_extent[1], v.z_min, v.z_max,
++                  v.ndc_scale[0], v.ndc_scale[1], v.ndc_scale[2], v.ndc_offset[0], v.ndc_offset[1],
++                  v.ndc_offset[2]);
++    }
++  }
++
++  struct ReprojectionFrame {
++    uint64_t swap = 0;
++    std::array<float, 16> matrix;
++    ReprojectionMatrix viewport_matrix;
++    std::vector<uint8_t> depth, color;
++    xenos::Endian depth_endian, color_endian;
++    uint32_t depth_tile, color_tile;
++    size_t depth_resolve;
++    bool float_depth;
++    bool matrix_valid = false;
++    bool viewport_matrix_valid = false;
++  };
++
++  const PositionDraw* FindSceneDraw(uint64_t fingerprint) const {
++    const PositionDraw* result = nullptr;
++    if (position_omitted_) return nullptr;
++    for (const auto& draw : position_draws_) {
++      if (draw.resolves_before_draw >= reproject_current_.depth_resolve ||
++          draw.depth_tile != reproject_current_.depth_tile ||
++          (!reproject_current_.color.empty() && draw.rt0_tile != reproject_current_.color_tile) ||
++          (draw.matrix_hash & 0x00FFFFFFFFFFFFFFull) != fingerprint) continue;
++      const auto vte = std::bit_cast<reg::PA_CL_VTE_CNTL>(draw.vte);
++      // The traced shaders export homogeneous coordinates in this mode.
++      if (!vte.vtx_w0_fmt || vte.vtx_xy_fmt || vte.vtx_z_fmt ||
++          (result && (result->rt0_tile != draw.rt0_tile ||
++                      !SameViewport(result->viewport, draw.viewport)))) return nullptr;
++      result = &draw;
++    }
++    return result;
++  }
++
++  static bool ReadWord(const std::vector<uint8_t>& buffer, uint32_t x, uint32_t y,
++                       xenos::Endian endian, uint32_t& word) {
++    const int32_t offset = texture_util::GetTiledOffset2D(x, y, kWidth, 2);
++    if (offset < 0 || uint64_t(offset) + 4 > buffer.size()) return false;
++    std::memcpy(&word, buffer.data() + offset, sizeof(word));
++    word = xenos::GpuSwap(word, endian);
++    return true;
++  }
++
++  static double DecodeDepth(uint32_t word, bool float_depth, double float_scale) {
++    return float_depth ? double(xenos::Float20e4To32(word >> 8)) * float_scale :
++                         double(xenos::UNorm24To32(word >> 8));
++  }
++
++  static uint32_t ColorDistance(uint32_t a, uint32_t b) {
++    uint32_t distance = 0;
++    for (int shift : {0, 8, 16}) {
++      distance += std::abs(int((a >> shift) & 255) - int((b >> shift) & 255));
++    }
++    return distance;
++  }
++
++  static uint8_t ReadIntensity(const ReprojectionFrame& frame, int x, int y) {
++    uint32_t word = 0;
++    ReadWord(frame.color, x, y, frame.color_endian, word);
++    const uint32_t first = word & 255, second = (word >> 8) & 255, third = (word >> 16) & 255;
++    return uint8_t((first + 2 * second + third) >> 2);
++  }
++
++  std::vector<ImagePatchMotion> ReportImageMotion() const {
++    std::vector<uint8_t> old_intensity(kWidth * kHeight), new_intensity(kWidth * kHeight);
++    for (uint32_t y = 0; y < kHeight; ++y) {
++      for (uint32_t x = 0; x < kWidth; ++x) {
++        old_intensity[y * kWidth + x] = ReadIntensity(reproject_previous_, x, y);
++        new_intensity[y * kWidth + x] = ReadIntensity(reproject_current_, x, y);
++      }
++    }
++    const auto previous = [&](int x, int y) { return old_intensity[y * kWidth + x]; };
++    const auto current = [&](int x, int y) { return new_intensity[y * kWidth + x]; };
++    std::vector<ImagePatchMotion> matches;
++    std::vector<int> horizontal, vertical;
++    uint32_t attempted = 0;
++    for (int y = 48; y < int(kHeight) - 40; y += 96) {
++      for (int x = 48; x < int(kWidth) - 40; x += 112) {
++        ++attempted;
++        ImagePatchMotion match;
++        if (EstimateImagePatchMotion(previous, current, kWidth, kHeight, x, y, match)) {
++          matches.push_back(match);
++          horizontal.push_back(match.dx);
++          vertical.push_back(match.dy);
++        }
++      }
++    }
++    std::sort(horizontal.begin(), horizontal.end());
++    std::sort(vertical.begin(), vertical.end());
++    const size_t middle = horizontal.size() / 2;
++    REXGPU_INFO("[Majin scene probe] image_motion from={} to={} matches={}/{} "
++                "median_dx_px={} median_dy_px={}",
++                reproject_previous_.swap, reproject_current_.swap, horizontal.size(), attempted,
++                horizontal.empty() ? 0 : horizontal[middle],
++                vertical.empty() ? 0 : vertical[middle]);
++    return matches;
++  }
++
++  void ScoreImageAnchors(const std::vector<ImagePatchMotion>& matches) const {
++    ReprojectionMatrix transform;
++    if (!MakeReprojection(reproject_previous_.viewport_matrix, reproject_current_.viewport_matrix,
++                          transform)) return;
++    std::vector<double> errors, zero_errors;
++    uint32_t within_one = 0, within_three = 0;
++    for (const auto& match : matches) {
++      uint32_t word;
++      if (!ReadWord(reproject_previous_.depth, match.x, match.y, reproject_previous_.depth_endian,
++                    word)) continue;
++      const double z = DecodeDepth(word, reproject_previous_.float_depth, 0.5);
++      ProjectedPoint point;
++      if (!std::isfinite(z) || z <= 0.00001 || z >= 0.99999 ||
++          !ReprojectPoint(transform, match.x, match.y, z, kWidth, kHeight, point)) continue;
++      const double error = std::hypot(point.x - (match.x + match.dx),
++                                      point.y - (match.y + match.dy));
++      errors.push_back(error);
++      zero_errors.push_back(std::hypot(double(match.dx), double(match.dy)));
++      within_one += error <= 1.0;
++      within_three += error <= 3.0;
++    }
++    if (errors.empty()) {
++      REXGPU_INFO("[Majin scene probe] image_anchor_score from={} to={} valid=0/{}",
++                  reproject_previous_.swap, reproject_current_.swap, matches.size());
++      return;
++    }
++    std::sort(errors.begin(), errors.end());
++    std::sort(zero_errors.begin(), zero_errors.end());
++    const size_t middle = errors.size() / 2;
++    const size_t p90 = (9 * errors.size() - 1) / 10;
++    REXGPU_INFO("[Majin scene probe] image_anchor_score from={} to={} valid={}/{} "
++                "median_error_px={:.3f} p90_error_px={:.3f} "
++                "zero_median_px={:.3f} zero_p90_px={:.3f} within_one={} within_three={}",
++                reproject_previous_.swap, reproject_current_.swap, errors.size(), matches.size(),
++                errors[middle], errors[p90], zero_errors[middle], zero_errors[p90],
++                within_one, within_three);
++  }
++
++  void ScoreReprojection(const ReprojectionMatrix& previous, const ReprojectionMatrix& current,
++                         const char* variant, double float_scale) const {
++    ReprojectionMatrix transform;
++    if (!MakeReprojection(previous, current, transform)) return;
++    uint32_t available = 0, predicted = 0;
++    double motion = 0, dx = 0, dy = 0, depth_error = 0, color_error = 0, zero_motion_error = 0;
++    for (uint32_t y = 24; y < kHeight - 24; y += 24) {
++      for (uint32_t x = 24; x < kWidth - 24; x += 24) {
++        uint32_t old_depth, old_color, same_pixel_color, new_depth, new_color;
++        if (!ReadWord(reproject_previous_.depth, x, y, reproject_previous_.depth_endian, old_depth) ||
++            !ReadWord(reproject_previous_.color, x, y, reproject_previous_.color_endian, old_color) ||
++            !ReadWord(reproject_current_.color, x, y, reproject_current_.color_endian, same_pixel_color))
++          continue;
++        const double z = DecodeDepth(old_depth, reproject_previous_.float_depth, float_scale);
++        // Skip unresolved / clear pixels on both common depth conventions.
++        if (!std::isfinite(z) || z <= 0.00001 || z >= 0.99999) continue;
++        ++available;
++        ProjectedPoint point;
++        if (!ReprojectPoint(transform, x, y, z, kWidth, kHeight, point)) continue;
++        const auto px = uint32_t(std::lround(point.x));
++        const auto py = uint32_t(std::lround(point.y));
++        if (!ReadWord(reproject_current_.depth, px, py, reproject_current_.depth_endian, new_depth) ||
++            !ReadWord(reproject_current_.color, px, py, reproject_current_.color_endian, new_color))
++          continue;
++        const double new_z = DecodeDepth(new_depth, reproject_current_.float_depth, float_scale);
++        if (!std::isfinite(new_z) || new_z <= 0.00001 || new_z >= 0.99999) continue;
++        ++predicted;
++        motion += std::hypot(point.x - x, point.y - y);
++        dx += point.x - x;
++        dy += point.y - y;
++        depth_error += std::abs(point.z - new_z);
++        color_error += ColorDistance(old_color, new_color) / 3.0;
++        zero_motion_error += ColorDistance(old_color, same_pixel_color) / 3.0;
++      }
++    }
++    if (!predicted) {
++      REXGPU_INFO("[Majin scene probe] reprojection from={} to={} variant={} depth_factor={} "
++                  "valid=0/{} no_score=true",
++                  reproject_previous_.swap, reproject_current_.swap, variant, float_scale,
++                  available);
++      return;
++    }
++    const double samples = predicted;
++    REXGPU_INFO("[Majin scene probe] reprojection from={} to={} variant={} depth_factor={} "
++                "valid={}/{} mean_motion_px={:.3f} mean_dx_px={:.3f} mean_dy_px={:.3f} "
++                "depth_mae={:.6f} rgb_mae={:.3f} zero_motion_mae={:.3f}",
++                reproject_previous_.swap, reproject_current_.swap, variant, float_scale,
++                predicted, available, motion / samples, dx / samples, dy / samples, depth_error / samples,
++                color_error / samples, zero_motion_error / samples);
++  }
++
++  void ReportReprojection() {
++    next_live_scene_pass_ = {};
++    reproject_current_.swap = frame_;
++    const bool consecutive = reproject_previous_.swap && reproject_previous_.swap + 1 == frame_;
++    std::vector<ImagePatchMotion> image_matches;
++    if (consecutive && !reproject_previous_.color.empty() && !reproject_current_.color.empty()) {
++      image_matches = ReportImageMotion();
++    }
++    const ViewConstants* best = nullptr;
++    uint64_t best_fingerprint = 0;
++    bool tied = false;
++    for (const auto& [key, value] : camera_constants_) {
++      if ((key >> 56) != 96 || !value.shared) continue;
++      if (!best || value.draws > best->draws) {
++        best = &value;
++        best_fingerprint = key & 0x00FFFFFFFFFFFFFFull;
++        tied = false;
++      } else if (value.draws == best->draws) {
++        tied = true;
++      }
++    }
++    const bool has_depth = LiveHeight() ? gpu_depth_resolve_ != 0 : !reproject_current_.depth.empty();
++    if (!best || tied || best->draws * 2 < camera_draws_ || !has_depth) {
++      if (!LiveHeight()) REXGPU_INFO("[Majin scene probe] reprojection swap={} incomplete matrix={} depth={} color={}",
++                  frame_, best ? best->draws : 0, !reproject_current_.depth.empty(),
++                  !reproject_current_.color.empty());
++    } else {
++      reproject_current_.matrix = best->values;
++      reproject_current_.matrix_valid = true;
++      if (!LiveHeight()) REXGPU_INFO("[Majin scene probe] reprojection_inputs swap={} depth_resolve={} color_available={}",
++                  frame_, reproject_current_.depth_resolve, !reproject_current_.color.empty());
++      if (const auto* draw = FindSceneDraw(best_fingerprint)) {
++        reproject_current_.viewport_matrix = MatrixRows(best->values, false);
++        ApplyViewport(reproject_current_.viewport_matrix, draw->viewport, kWidth, kHeight);
++        reproject_current_.viewport_matrix_valid = true;
++        next_live_scene_pass_ = {draw->viewport, draw->rt0_tile, draw->depth_tile, gpu_depth_resolve_};
++      } else if (!LiveHeight()) {
++        REXGPU_INFO("[Majin scene probe] reprojection swap={} no_matching_homogeneous_viewport=true", frame_);
++      }
++      if (consecutive && reproject_previous_.matrix_valid) {
++        const bool compare_color = !reproject_previous_.color.empty() && !reproject_current_.color.empty();
++        if (compare_color) {
++          for (bool transpose : {false, true}) {
++            const auto previous = MatrixRows(reproject_previous_.matrix, transpose);
++            const auto current = MatrixRows(reproject_current_.matrix, transpose);
++            const char* variant = transpose ? "raw_transposed" : "raw_rows";
++            ScoreReprojection(previous, current, variant, 0.5);
++            if (reproject_current_.float_depth || reproject_previous_.float_depth) {
++              ScoreReprojection(previous, current, variant, 1.0);
++            }
++          }
++        }
++        if (reproject_previous_.viewport_matrix_valid && reproject_current_.viewport_matrix_valid) {
++          if (compare_color) {
++            ScoreReprojection(reproject_previous_.viewport_matrix, reproject_current_.viewport_matrix,
++                              "host_viewport", 0.5);
++            ScoreImageAnchors(image_matches);
++          }
++          if (gpu_depth_resolve_ && gpu_depth_resolve_ == reproject_current_.depth_resolve &&
++              MakeReprojection(reproject_current_.viewport_matrix, reproject_previous_.viewport_matrix,
++                               gpu_projection_)) {
++            gpu_motion_frame_ = frame_;
++            gpu_reference_test_ = frame_ == start_frame_ + 1 &&
++                                  REXCVAR_GET(majin_scene_probe_motion_reference);
++            if (gpu_reference_test_) {
++              // Apply a known 12 px right and 6 px up only to the diagnostic output.
++              gpu_projection_ = {1, 0, 0, 24.0 / kWidth, 0, 1, 0, 12.0 / kHeight,
++                                 0, 0, 1, 0, 0, 0, 0, 1};
++            }
++          }
++        }
++      }
++    }
++    reproject_previous_ = std::move(reproject_current_);
++    reproject_current_ = {};
++  }
++
++  static bool IsInvertible(const std::array<float, 16>& values) {
++    // Reject constant rows that cannot be a projective transform.
++    double rows[4][4];
++    for (size_t row = 0; row < 4; ++row) {
++      float scale = 0;
++      for (size_t col = 0; col < 4; ++col)
++        scale = std::max(scale, std::abs(values[row * 4 + col]));
++      if (scale == 0) return false;
++      for (size_t col = 0; col < 4; ++col)
++        rows[row][col] = double(values[row * 4 + col]) / scale;
++    }
++    for (size_t col = 0; col < 4; ++col) {
++      size_t pivot = col;
++      for (size_t row = col + 1; row < 4; ++row) {
++        if (std::abs(rows[row][col]) > std::abs(rows[pivot][col])) pivot = row;
++      }
++      if (std::abs(rows[pivot][col]) < 1e-8) return false;
++      std::swap(rows[pivot], rows[col]);
++      for (size_t row = col + 1; row < 4; ++row) {
++        const double factor = rows[row][col] / rows[col][col];
++        for (size_t k = col + 1; k < 4; ++k) rows[row][k] -= factor * rows[col][k];
++      }
++    }
++    return true;
++  }
++
++  void ReportViewConstants() const {
++    if (!camera_draws_ && !camera_dynamic_draws_) return;
++    const auto rank = [](const auto& a, const auto& b) {
++      if (a.second.draws != b.second.draws) return a.second.draws > b.second.draws;
++      if (a.second.shared != b.second.shared) return a.second.shared;
++      return a.first < b.first;
++    };
++    std::vector<std::pair<uint64_t, ViewConstants>> top;
++    for (const auto& [key, value] : camera_constants_) {
++      if (value.draws >= 3) top.emplace_back(key, value);
++    }
++    const size_t count = std::min<size_t>(24, top.size());
++    std::partial_sort(top.begin(), top.begin() + count, top.end(), rank);
++    REXGPU_INFO("[Majin scene probe] camera swap={} draws={} with_dynamic_addressing={} "
++                "groups={} omitted_observations={}",
++                frame_, camera_draws_, camera_dynamic_draws_, camera_constants_.size(),
++                camera_omitted_);
++    for (size_t i = 0; i < count; ++i) {
++      const auto& [key, value] = top[i];
++      REXGPU_INFO("[Majin scene probe] camera swap={} slot={} fingerprint={:014X} "
++                  "draws={} shared_shaders={}",
++                  frame_, key >> 56, key & 0x00FFFFFFFFFFFFFFull, value.draws, value.shared);
++    }
++  }
++
++  void PollCaptureKey() {
++    if (capture_ >= 3) return;
++    DWORD focused_process = 0;
++    GetWindowThreadProcessId(GetForegroundWindow(), &focused_process);
++    if (focused_process != GetCurrentProcessId()) {
++      key_focused_ = false;
++      return;
++    }
++    const SHORT state = GetAsyncKeyState(VK_F10);
++    const bool down = state < 0;
++    const bool pressed = key_focused_ && !key_down_ && (down || (state & 1) != 0);
++    key_focused_ = true;
++    key_down_ = down;
++    if (!pressed || (start_frame_ && frame_ < start_frame_ + 4 * interval_)) return;
++    start_frame_ = frame_ + 12;
++    REXGPU_INFO("[Majin scene probe] armed capture={} first_swap={}",
++                ++capture_, start_frame_);
++  }
++
++  // Draws and swaps are processed in order on the GPU command thread.
++  uint64_t start_frame_;
++  const uint32_t interval_;
++  const bool interactive_;
++  const bool reproject_;
++  bool key_focused_ = false;
++  bool key_down_ = false;
++  uint32_t capture_ = 0;
++  uint64_t frame_ = 1;
++  uint32_t draw_count_ = 0;
++  size_t run_count_ = 0;
++  std::array<DrawRun, 2 * kRunsPerEnd> runs_;
++  size_t resolve_count_ = 0;
++  std::array<SceneResolve, 256> resolves_;
++  uint32_t texture_bindings_ = 0;
++  uint32_t linked_bindings_ = 0;
++  Microsoft::WRL::ComPtr<ID3D12Resource> color_readback_;
++  Microsoft::WRL::ComPtr<ID3D12Resource> color_candidates_readback_;
++  std::array<ColorCandidate, 6> color_candidates_{};
++  size_t color_candidate_count_ = 0;
++  std::unordered_map<uint64_t, ViewConstants> camera_constants_;
++  uint32_t camera_draws_ = 0;
++  uint32_t camera_dynamic_draws_ = 0;
++  uint32_t camera_omitted_ = 0;
++  std::vector<PositionDraw> position_draws_;
++  uint32_t position_omitted_ = 0;
++  ReprojectionFrame reproject_current_{}, reproject_previous_{};
++  SceneMotionGpu gpu_motion_;
++#ifdef MAJIN_HAS_FSR31_PROBE
++  std::unique_ptr<Fsr31ScenePreview> fsr_preview_;
++  std::vector<uint32_t> fsr_color_;
++  uint64_t fsr_color_frame_ = 0;
++#endif
++#ifdef MAJIN_HAS_SCENE_UPSCALER
++  Microsoft::WRL::ComPtr<ID3D12Resource> live_color_buffer_;
++  SceneUpscaleLive::PackedColors live_colors_{};
++  uint64_t live_presented_ = 0;
++  uint32_t last_live_capture_ = 0;
++#endif
++  bool live_color_ready_ = false;
++  bool live_hud_overlay_ = false, live_overlay_captured_ = false;
++  bool live_usa_presentation_ = false, live_usa_presentation_captured_ = false;
++  uint64_t last_overlay_swap_ = 0, live_overlay_frames_ = 0;
++  uint32_t live_color_traces_ = 0;
++  bool live_reference_logged_ = false;
++  struct LiveScenePass {
++    draw_util::ViewportInfo viewport;
++    uint32_t color_tile = 0, depth_tile = 0;
++    size_t depth_resolve = 0;
++  } live_scene_pass_{}, next_live_scene_pass_{};
++  uint64_t last_live_swap_ = 0, live_status_start_ = 0;
++  std::string_view live_status_, last_live_status_;
++  std::array<float, 2> current_live_jitter_{}, completed_live_jitter_{};
++  uint32_t jitter_draws_ = 0, jitter_depth_writes_ = 0;
++  uint32_t completed_jitter_draws_ = 0, completed_jitter_depth_writes_ = 0;
++  bool completed_live_sample_ = false;
++  ReprojectionMatrix gpu_projection_{};
++  size_t gpu_depth_resolve_ = 0;
++  uint64_t gpu_motion_frame_ = 0;
++  bool gpu_reference_test_ = false;
++};
++
++int32_t SceneProbeStartFrame() {
++  static const int32_t start = REXCVAR_GET(majin_scene_probe_start_frame);
++  return start;
++}
++
++bool SceneProbeInteractive() {
++  static const bool enabled = REXCVAR_GET(majin_scene_probe_f10);
++  return enabled;
++}
++
++SceneProbe& GetSceneProbe() {
++  thread_local SceneProbe probe(static_cast<uint64_t>(std::max(0, SceneProbeStartFrame())),
++                                SceneProbeInteractive(),
++                                SceneProbe::ConfiguredLiveHeight() || REXCVAR_GET(majin_scene_probe_reproject));
++  return probe;
++}
++
++SceneProbe* RecordSceneResolve(const RegisterFile& regs, uint32_t address, uint32_t length) {
++  if (length && (SceneProbeInteractive() || SceneProbeStartFrame() > 0 || SceneProbe::LiveHeight())) {
++    auto& probe = GetSceneProbe();
++    if (probe.TracksCurrentFrame()) {
++      probe.RecordResolve(regs, address, length);
++      return &probe;
++    }
++  }
++  return nullptr;
++}
++
++}  // namespace
+ 
+ // Generated with `xb buildshaders`.
+ namespace shaders {
+@@ -1628,6 +3431,7 @@
+ 
+ void D3D12CommandProcessor::ShutdownContext() {
+   AwaitAllQueueOperationsCompletion();
++  if (SceneProbe::WantsFsrPreview() || SceneProbe::ConfiguredLiveHeight()) GetSceneProbe().ShutdownUpscaling();
+   InvalidateAllVertexBufferResidency();
+   ShutdownOcclusionQueryResources();
+ 
+@@ -1894,6 +3698,23 @@
+ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
+                                       uint32_t frontbuffer_height) {
+   SCOPE_profile_cpu_f("gpu");
++  const uint32_t upscale_height = SceneProbe::LiveHeight();
++  const bool probe_active = SceneProbeInteractive() || SceneProbeStartFrame() > 0 || upscale_height;
++  const bool host_targets = render_target_cache_ &&
++      render_target_cache_->GetPath() == RenderTargetCache::Path::kHostRenderTargets;
++  const auto presented_page = probe_active ? register_file_->GetTextureFetch(0).base_address : 0;
++  if (upscale_height) {
++    GetSceneProbe().PrepareLiveColor(presented_page, host_targets &&
++        frontbuffer_width == SceneProbe::kWidth && frontbuffer_height == SceneProbe::kHeight);
++  } else if (probe_active && GetSceneProbe().WantsSceneColor()) {
++    auto& probe = GetSceneProbe();
++    if (const uint64_t submitted = probe.ColorComparisonSubmission(presented_page)) {
++      CheckSubmissionFence(submitted);
++      if (submission_completed_ >= submitted) probe.ReportSceneColor(presented_page);
++    }
++  }
++  const bool probe_sampled = probe_active && GetSceneProbe().FinishFrame(
++          frontbuffer_width, frontbuffer_height, host_targets, presented_page);
+   vertex_buffers_in_sync_[0] = 0;
+   vertex_buffers_in_sync_[1] = 0;
+ 
+@@ -1909,6 +3730,24 @@
+   if (!BeginSubmission(true)) {
+     REXGPU_ERROR("IssueSwap: BeginSubmission failed");
+     return;
++  }
++  ID3D12Resource* upscaled_output = nullptr;
++  if ((probe_sampled || upscale_height) && GetSceneProbe().RecordGpuMotion(*this)) {
++    const uint64_t submitted = submission_current_;
++    if (EndSubmission(false)) {
++      if (upscale_height) {
++        upscaled_output = GetSceneProbe().RunLiveUpscaling(*this);
++      } else {
++        CheckSubmissionFence(submitted);
++        if (submission_completed_ >= submitted) {
++          GetSceneProbe().ReportGpuMotion();
++          GetSceneProbe().RunFsrPreview(*this);
++        }
++      }
++      if (!BeginSubmission(true)) return;
++    } else if (upscale_height) {
++      GetSceneProbe().ReportLiveSubmissionFailure();
++    }
+   }
+ 
+   // Obtain the actual swap source texture size (resolution-scaled if it's a
+@@ -1979,11 +3818,31 @@
+           guest_output_width, guest_output_height);
+     }
+   }
++  if (upscaled_output) {
++    swap_texture_resource = upscaled_output;
++    swap_texture_desc = upscaled_output->GetDesc();
++    guest_output_width = source_width_scaled = uint32_t(swap_texture_desc.Width);
++    guest_output_height = source_height_scaled = swap_texture_desc.Height;
++    frontbuffer_format = xenos::TextureFormat::k_8_8_8_8;
++    swap_texture_srv_desc = {};
++    swap_texture_srv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++    swap_texture_srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++    swap_texture_srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++    swap_texture_srv_desc.Texture2D.MipLevels = 1;
++  }
++  if (upscale_height) GetSceneProbe().ReportLiveOutcome();
+ 
+   system::X_VIDEO_MODE video_mode;
+   kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
+   uint32_t display_width = std::max(uint32_t(1), uint32_t(video_mode.display_width));
+   uint32_t display_height = std::max(uint32_t(1), uint32_t(video_mode.display_height));
++
++  if (probe_sampled) {
++    REXGPU_INFO(
++        "[Majin scene probe] present source={}x{} active={}x{} format={} nominal_display={}x{}",
++        source_width_scaled, source_height_scaled, guest_output_width, guest_output_height,
++        static_cast<uint32_t>(swap_texture_desc.Format), display_width, display_height);
++  }
+ 
+   presenter->RefreshGuestOutput(
+       guest_output_width, guest_output_height, display_width, display_height,
+@@ -2253,7 +4112,15 @@
+ 
+   // End the frame even if did not present for any reason (the image refresher
+   // was not called), to prevent leaking per-frame resources.
++#if defined(MAJIN_HAS_FSR31_PROBE) && defined(MAJIN_HAS_XESS_SR)
++  if (EndSubmission(true) && SceneProbe::ConfiguredLiveHeight()) {
++    GetSceneProbe().PollLiveMode(GetD3D12Provider().GetDevice(), [this] {
++      return AwaitAllQueueOperationsCompletion() && !queue_operations_done_since_submission_signal_;
++    });
++  }
++#else
+   EndSubmission(true);
++#endif
+ }
+ 
+ void D3D12CommandProcessor::OnPrimaryBufferEnd() {
+@@ -2464,9 +4331,16 @@
+ 
+   // Update system constants before uploading them.
+   // TODO(Triang3l): With ROV, pass the disabled render target mask for safety.
++  auto shader_viewport = viewport_info;
++  if (SceneProbe::LiveHeight() && REXCVAR_GET(majin_fsr_live_jitter) && host_render_targets_used &&
++      is_rasterization_done && primitive_polygonal && primitive_type != xenos::PrimitiveType::kRectangleList &&
++      normalized_depth_control.z_enable && !memexport_used) {
++    GetSceneProbe().ApplyLiveJitter(regs, *vertex_shader,
++                                  normalized_depth_control.z_write_enable != 0, shader_viewport);
++  }
+   UpdateSystemConstantValues(memexport_used, primitive_polygonal,
+                              primitive_processing_result.line_loop_closing_index,
+-                             primitive_processing_result.host_shader_index_endian, viewport_info,
++                             primitive_processing_result.host_shader_index_endian, shader_viewport,
+                              used_texture_mask, normalized_depth_control, normalized_color_mask);
+ 
+   // Update constant buffers, descriptors and root parameters.
+@@ -2694,6 +4568,28 @@
+     }
+   }
+ 
++  if ((SceneProbeInteractive() || SceneProbeStartFrame() > 0 || SceneProbe::LiveHeight()) &&
++      host_render_targets_used && is_rasterization_done) {
++    auto& probe = GetSceneProbe();
++    if (probe.TracksCurrentFrame()) {
++      const auto scissor = regs.Get<reg::PA_SC_SCREEN_SCISSOR_BR>();
++      SceneDrawLayout layout{bound_depth_and_color_render_target_bits,
++                             normalized_color_mask,
++                             regs.Get<reg::RB_SURFACE_INFO>().surface_pitch,
++                             scissor.br_x,
++                             scissor.br_y,
++                             normalized_depth_control.z_write_enable != 0,
++                             {}};
++      std::copy_n(bound_depth_and_color_render_target_formats, layout.formats.size(),
++                  layout.formats.begin());
++      probe.RecordDraw(layout, regs, used_texture_mask);
++      if ((SceneProbe::LiveHeight() || REXCVAR_GET(majin_scene_probe_camera)) && layout.depth_writes &&
++          layout.color_write_mask && layout.pitch == SceneProbe::kWidth) {
++        probe.RecordViewConstants(regs, *vertex_shader, viewport_info);
++      }
++    }
++  }
++
+   if (memexport_used) {
+     // Make sure this memexporting draw is ordered with other work using shared
+     // memory as a UAV.
+@@ -2880,8 +4776,84 @@
+   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(d3d12_readback_resolve));
+   if (readback_mode == ReadbackResolveMode::kDisabled) {
+     uint32_t written_address, written_length;
+-    return render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
+-                                         written_address, written_length);
++    const bool resolved = render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
++                                                        written_address, written_length);
++    auto* probe = resolved ? RecordSceneResolve(*register_file_, written_address, written_length) :
++                            nullptr;
++    if (probe && probe->IsAlignmentCandidate(*register_file_)) {
++      const auto& regs = *register_file_;
++      draw_util::ResolveInfo geometry;
++      const bool fixed16 = render_target_cache_->IsFixed16TruncatedToMinus1To1();
++      if (draw_util::GetResolveInfo(regs, *memory_, render_target_cache_->draw_resolution_scale_x(),
++                                   render_target_cache_->draw_resolution_scale_y(), fixed16, fixed16,
++                                   geometry)) {
++        if (!SceneProbe::LiveHeight()) probe->ReportAlignment(geometry);
++        const auto extent = regs.Get<reg::RB_COPY_DEST_PITCH>();
++        const auto destination = regs.Get<reg::RB_COPY_DEST_INFO>();
++        const bool depth = geometry.IsCopyingDepth();
++        const bool compare_color = !depth && probe->WantsSceneColor() &&
++                                   regs.Get<reg::RB_COPY_CONTROL>().copy_src_select == 0 &&
++                                   !geometry.coordinate_info.edram_offset_x_div_8 &&
++                                   !geometry.coordinate_info.edram_offset_y_div_8;
++        const bool reproject_surface = probe->WantsReprojectionSurface(geometry);
++        if ((compare_color || reproject_surface) &&
++            !texture_cache_->IsDrawResolutionScaled() && !destination.copy_dest_array &&
++            static_cast<uint32_t>(destination.copy_dest_endian) <=
++                static_cast<uint32_t>(xenos::Endian::k16in32) &&
++            (depth || destination.copy_dest_format == xenos::ColorFormat::k_8_8_8_8) &&
++            extent.copy_dest_pitch == SceneProbe::kWidth &&
++            extent.copy_dest_height == SceneProbe::kHeight &&
++            geometry.coordinate_info.width_div_8 * 8 == SceneProbe::kWidth &&
++            geometry.height_div_8 * 8 == SceneProbe::kHeight &&
++            geometry.copy_dest_base == written_address &&
++            regs[XE_GPU_REG_RB_COPY_DEST_BASE] == written_address &&
++            !geometry.copy_dest_coordinate_info.offset_x_div_8 &&
++            !geometry.copy_dest_coordinate_info.offset_y_div_8 &&
++            written_length <= SceneProbe::kReadbackCapacity) {
++          shared_memory_->UseAsCopySource();
++          SubmitBarriers();
++          if (compare_color) {
++            probe->CaptureColorCandidate(*this, shared_memory_->GetBuffer(), written_address,
++                                         written_length, destination.value);
++          }
++          const auto endian = static_cast<xenos::Endian>(destination.copy_dest_endian);
++          const bool float_depth = geometry.depth_edram_info.format ==
++                                    static_cast<uint32_t>(xenos::DepthRenderTargetFormat::kD24FS8);
++          if (SceneProbe::LiveHeight()) {
++            if (depth && reproject_surface) {
++              probe->CaptureLiveDepth(*this, shared_memory_->GetBuffer(), written_address,
++                                      written_length, endian, float_depth,
++                                      geometry.depth_edram_info.base_tiles);
++            }
++          } else if (auto* buffer = reproject_surface ?
++                         probe->RequestColorReadback(GetD3D12Provider().GetDevice()) : nullptr) {
++            if (depth && reproject_surface) {
++              probe->CaptureGpuDepth(*this, shared_memory_->GetBuffer(), written_address,
++                                     written_length, endian, float_depth);
++            }
++            deferred_command_list_.D3DCopyBufferRegion(buffer, 0, shared_memory_->GetBuffer(),
++                                                       written_address, written_length);
++            const uint64_t submitted = submission_current_;
++            if (EndSubmission(false)) {
++              CheckSubmissionFence(submitted);
++              if (submission_completed_ >= submitted) {
++                D3D12_RANGE read_range{0, written_length};
++                void* mapped = nullptr;
++                if (SUCCEEDED(buffer->Map(0, &read_range, &mapped))) {
++                  const auto* pixels = static_cast<const uint8_t*>(mapped);
++                  probe->SaveReprojectionSurface(
++                        pixels, written_length, endian, depth, float_depth,
++                        depth ? geometry.depth_edram_info.base_tiles : geometry.color_edram_info.base_tiles);
++                  const D3D12_RANGE no_write{0, 0};
++                  buffer->Unmap(0, &no_write);
++                }
++              }
++            }
++          }
++        }
++      }
++    }
++    return resolved;
+   }
+   return IssueCopy_ReadbackResolvePath();
+ }
+@@ -2896,6 +4868,8 @@
+   if (!written_length) {
+     return true;
+   }
++
++  RecordSceneResolve(*register_file_, written_address, written_length);
+ 
+   if (!memory_->TranslatePhysical(written_address)) {
+     return true;
+--- a/src/graphics/pipeline/shader/translator.cpp
++++ b/src/graphics/pipeline/shader/translator.cpp
+@@ -185,6 +185,9 @@
+   }
+   ucode_disassembly_ = ucode_disasm_buffer.to_string();
+ 
++  std::memcpy(constant_register_map_.absolute_float_bitmap, constant_register_map_.float_bitmap,
++              sizeof(constant_register_map_.absolute_float_bitmap));
++
+   if (constant_register_map_.float_dynamic_addressing) {
+     // All potentially can be referenced.
+     constant_register_map_.float_count = 256;
+--- a/include/rex/graphics/pipeline/shader/shader.h
++++ b/include/rex/graphics/pipeline/shader/shader.h
+@@ -706,6 +706,9 @@
+     // on the shader type and SQ_VS/PS_CONST registers. Each bit corresponds to
+     // a storage index from the type base.
+     uint64_t float_bitmap[256 / 64];
++    // Absolute reads only, before the packed upload bitmap is widened for
++    // shaders that also address constants dynamically.
++    uint64_t absolute_float_bitmap[256 / 64];
+     // Bitmap of all loop constants read by the shader.
+     // Each bit corresponds to a storage index [0-31].
+     uint32_t loop_bitmap;

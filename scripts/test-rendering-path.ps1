@@ -4,7 +4,7 @@ $root=Split-Path $PSScriptRoot -Parent
 if(!$GameDataRoot){$GameDataRoot=Join-Path $root 'private/game-data'}
 $fixture=Join-Path $env:TEMP ('Majin rendering test '+[Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path (Join-Path $fixture 'scripts'),(Join-Path $fixture 'prototype/out/build/win-amd64-release') -Force | Out-Null
-foreach($name in @('run.ps1','game-data.ps1','frame-rate.ps1','diagnostics-common.ps1','performance-metrics.cs')){Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $fixture 'scripts')}
+foreach($name in @('run.ps1','game-data.ps1','disc-image.cs','frame-rate.ps1','game-language.ps1','diagnostics-common.ps1','performance-metrics.cs')){Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $fixture 'scripts')}
 Set-Content -LiteralPath (Join-Path $fixture 'prototype/out/build/win-amd64-release/majin.exe') -Value 'Test placeholder. Never executed.'
 $runner=Join-Path $fixture 'scripts/run.ps1'
 function Assert($value,$message){if(!$value){throw $message}}

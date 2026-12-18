@@ -18,13 +18,7 @@ foreach($session in $sessions){
         if($entry){$index+=$entry}else{$notes.Add('Excluded or size-limited artifact: '+$file.Name)}
     }
 }
-$binaries=@()
-foreach($configuration in @('release','debug')){
-    $build=Join-Path $root ('prototype/out/build/win-amd64-'+$configuration)
-    if(Test-Path -LiteralPath $build){foreach($binary in Get-ChildItem -LiteralPath $build -File | Where-Object Name -Match '^(majin\.exe|rexruntime[d]?\.dll|rexgpu-xenos[d]?\.dll)$'){
-        $binaries+=@{Name=$binary.Name;Configuration=$configuration;SHA256=(Get-FileHash -LiteralPath $binary.FullName -Algorithm SHA256).Hash}
-    }}
-}
+$binaries=@(Get-MajinDiagnosticBinaries $root)
 $hardware=$null
 if($allowHardware){try{$hardware=Get-MajinHardwareSummary}catch{$notes.Add('Hardware query unavailable: '+$_.Exception.GetType().Name)}}
 $version=if(Test-Path -LiteralPath (Join-Path $root 'VERSION')){(Get-Content -LiteralPath (Join-Path $root 'VERSION') -Raw).Trim()}else{'unversioned'}

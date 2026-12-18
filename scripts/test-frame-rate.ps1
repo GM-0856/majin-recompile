@@ -5,7 +5,7 @@ $root=Split-Path $PSScriptRoot -Parent
 if(!$GameDataRoot){$GameDataRoot=Get-MajinGameDataPath}
 $fixture=Join-Path $env:TEMP ('Majin frame mode '+[Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path (Join-Path $fixture 'scripts'),(Join-Path $fixture 'prototype/out/build/win-amd64-release') -Force | Out-Null
-foreach($name in @('run.ps1','game-data.ps1','frame-rate.ps1')){Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $fixture 'scripts')}
+foreach($name in @('run.ps1','game-data.ps1','disc-image.cs','frame-rate.ps1','game-language.ps1')){Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $fixture 'scripts')}
 Set-Content -LiteralPath (Join-Path $fixture 'prototype/out/build/win-amd64-release/majin.exe') -Value 'Synthetic marker majin_60fps; never executed.'
 $runner=Join-Path $fixture 'scripts/run.ps1'
 function Check($condition,$message){if(!$condition){throw $message}}

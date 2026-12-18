@@ -39,9 +39,12 @@ $suffix=if($Configuration -eq 'Debug'){'d'}else{''}
 $runtime=Join-Path $projectRoot "tools/source/rexglue-sdk-audio-debug/out/win-amd64/$Configuration/rexruntime$suffix.dll"
 $target=Join-Path $projectRoot "prototype/out/build/$preset/rexruntime$suffix.dll"
 Copy-Item -LiteralPath $runtime -Destination $target -Force
-if((Get-FileHash $runtime).Hash -ne (Get-FileHash $target).Hash){throw 'Patched runtime verification failed.'}
+$runtimeHash=(Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
+if((Get-FileHash -LiteralPath $runtime -Algorithm SHA256).Hash -ne $runtimeHash){throw 'Patched runtime verification failed.'}
 $gpu=Join-Path $projectRoot "tools/source/rexglue-sdk-audio-debug/out/win-amd64/$Configuration/rexgpu-xenos$suffix.dll"
 $gpuTarget=Join-Path $projectRoot "prototype/out/build/$preset/rexgpu-xenos$suffix.dll"
 Copy-Item -LiteralPath $gpu -Destination $gpuTarget -Force
 if((Get-FileHash $gpu).Hash -ne (Get-FileHash $gpuTarget).Hash){throw 'Patched GPU verification failed.'}
+@{Schema=1;Edition='PAL';Sha256=$runtimeHash} | ConvertTo-Json |
+    Set-Content -LiteralPath (Join-Path (Split-Path $target -Parent) 'game-language.json') -Encoding UTF8
 Write-Output 'Game build complete; XMA recovery runtime and local Release frame capture GPU installed.'

@@ -100,6 +100,14 @@ if($frameHash -ne $frameExpected.NormalizedPatchedSHA256){throw 'Unexpected comm
 $graphicsChanges=@(git -C $source diff --name-only -- src/graphics)
 Check-Native 'Graphics source audit'
 if(@($graphicsChanges | Where-Object {$_ -ne $frameExpected.Path}).Count){throw 'Unrelated GPU source modifications detected; use a clean pinned SDK checkout.'}
+$languagePatch=Join-Path $patchRoot 'xgetlanguage-user-language.patch'
+git -C $source apply --reverse --check $languagePatch 2>$null
+if($LASTEXITCODE -ne 0){
+ git -C $source apply --check $languagePatch
+ Check-Native 'Game language patch check'
+ git -C $source apply $languagePatch
+ Check-Native 'Game language patch application'
+}
 git -C $source apply --check $fpsPatch
 Check-Native '60 FPS patch check'
 git -C $source apply $fpsPatch

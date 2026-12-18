@@ -4,6 +4,16 @@ Majin Recompile uses [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) v0.10
 
 The project-authored code is GPL-3.0-only; see LICENSE and COPYRIGHT.md. That selection does not replace upstream terms.
 
+## Dual-edition candidate and additional credits
+
+The USA executable in the test candidate is derived from [Majistic Recomp v0.1.5](https://github.com/kelvynzucco/majistic-recomp/releases/tag/v0.1.5) by Kelvyn Zucco. The corresponding public Majistic project tag resolves to `ae83182ee6f93cc578a3b0f05763d889e7ef3bbf`. All 23 authored `src/` files in the reference release archive match that tag. Majin Recompile supplies its own launcher, local UI-label changes and D3D12 temporal-upscaling renderer changes.
+
+The USA SDK also incorporates ReIGlue from the Forza Horizon 1: ReImagined contributors. Additional notices preserved from the reference release are indexed in [LICENSES/USA-SDK-v0.1.5/NOTICES.json](LICENSES/USA-SDK-v0.1.5/NOTICES.json).
+
+The actual USA SDK runtime identifies itself as `0.10.1.253-dev.g33d0412`, while the upstream tag's SDK preparation script pins a different revision. The exact SDK source and the build modifications behind this runtime are pending verification for public distribution.
+
+Optional temporal reconstruction providers are the AMD FidelityFX SDK 1.1.4 and Intel XeSS-SR SDK 3.0.2. The candidate uses the signed, unmodified provider DLLs with their own notices in the binary package.
+
 ## Dependency notices
 
 LICENSES/DEPENDENCY-NOTICES.json records notice paths and hashes. The package must copy these repository-controlled notices, including nested licenses that were absent from the earlier top-level-only copy.

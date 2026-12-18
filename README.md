@@ -4,20 +4,20 @@
 
 <p align="center">
   An unofficial Windows recompilation of <strong>Majin and the Forsaken Kingdom (Xbox 360)</strong>.<br>
-  Windows x64 Â· Direct3D 12 Â· European/PAL revision Â· Experimental community alpha
+  Windows x64 Â· Direct3D 12 Â· PAL and USA revisions Â· Experimental community alpha
 </p>
 
-Majin Recompile uses **ReXGlue SDK 0.10.0 and its Xenia-derived runtime** to run recompiled game code on PC. This is a community project, unaffiliated with the original developers or publisher.
+Majin Recompile uses ReXGlue and ReIGlue with their Xenia-derived runtimes to run recompiled game code on PC. Alpha 5 includes the USA application derived from [Majistic Recomp v0.1.5](https://github.com/kelvynzucco/majistic-recomp/releases/tag/v0.1.5). This is a community project, unaffiliated with the original developers or publisher.
 
 **No ISO, original game assets, DLC, saves, shader caches or generated game C++ are distributed in the repository or source companion. You must provide the files from your own legally acquired, supported copy of the game.**
 
-**The European/PAL Xbox 360 ISO was used for testing. American/USA and Japanese editions have not been tested.** Acceptance depends on the executable revision, not the ISO filename.
+**The supported European/PAL and North American/USA Xbox 360 revisions have both been play-tested.** Acceptance depends on the executable revision. Japanese and other revisions remain unsupported.
 
 This is the clean public source publication; the previous development history remains private. See [PUBLICATION.md](PUBLICATION.md).
 
 ## Download and play
 
-Download [**v0.1.0-alpha.4 â€” Windows x64**](https://github.com/GM-0856/majin-recompile/releases/tag/v0.1.0-alpha.4). Choose **Majin-Recompile-v0.1.0-alpha.4-Windows-x64.zip** to play. Developers should also download the matching **Sources.zip**, which includes the patched SDK and pinned dependencies; GitHub's automatic source ZIP contains only this project.
+Download [**v0.1.0-alpha.5 - Windows x64**](https://github.com/GM-0856/majin-recompile/releases/tag/v0.1.0-alpha.5). Choose **Majin-Recompile-v0.1.0-alpha.5-Windows-x64.zip** to play. Developer materials and their scope are documented in [source availability](ALPHA5_SOURCE_STATUS.md) and [third-party notices](THIRD_PARTY.md).
 
 1. Extract the entire Windows ZIP to a **short, writable folder on your local SSD**, such as `C:\Games\Majin`.
 2. Double-click **Majin FK Launcher.exe**. No manual terminal commands are needed; the Windows launcher currently uses PowerShell internally.
@@ -25,15 +25,27 @@ Download [**v0.1.0-alpha.4 â€” Windows x64**](https://github.com/GM-0856/ma
 4. Start with **1x Native (720p)**, **Original** frame rate and **Default** rendering. If the image disappears, try **RTV Compatibility (test)**, then **ROV Compatibility** if needed.
 5. Select **Controller** or **Keyboard + mouse (test)** and click **Play**. For the optional timing patch, select **60 FPS (test)**. **Esc** opens the quit confirmation; **Enter** opens the in-game pause menu in keyboard mode.
 
+Press **F11** after starting the game with the launcher to open or close the Majin Recompile settings panel. On compatible RTV sessions, FSR 3.1, XeSS-SR and Off can be selected in-game. Other preferences saved in the panel apply the next time you press **Play**.
+
+The launcher and the F11 settings offer English, Portuguese (Brazil and Portugal), Spanish, French, German, Italian, Dutch and Russian. **Game language** sets game menus, subtitles and voices at startup. The launcher remembers the selection for each edition. **Follow launcher language** uses the matching game language when available, with Portuguese (Brazil) mapped to Portuguese (Portugal), and falls back to English when the selected disc lacks that language.
+
+| Disc | Game language options |
+| --- | --- |
+| PAL | English, Portuguese (Portugal), Spanish, French, German, Italian, Dutch, Russian |
+| USA | English, Spanish, French |
+
+All eight PAL game languages were play-tested. The USA selector was also confirmed in gameplay. Automated checks cover the automatic selection and fallback for every launcher language on both editions.
+
 If a Microsoft runtime DLL is missing, install the [Microsoft Visual C++ x64 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). Windows x64/D3D12 is the current release platform. Linux/Vulkan is planned.
 
-Alpha.4 adds **RTV Compatibility (test)** and uses the same native binaries as Alpha.3.
+Alpha 5 adds the USA edition, temporal upscaling, the F11 settings panel, and game and launcher language selection.
 
 ## Features and current limits
 
 - **Original / 60 FPS (test):** an opt-in 60-FPS cap and timing changes, with Original retained as the default. Prerecorded movies keep their original cadence. This is not frame interpolation or a universal 60-FPS guarantee.
 - **Default / ROV Compatibility / RTV Compatibility (test):** each mode has a separate persistent shader cache. ROV restored missing images on the tested Ryzen 5 5500U. The RTV option uses the SDK's CPU draw extent estimates, following the [Majistic Recomp investigation](https://github.com/kelvynzucco/majistic-recomp/blob/v0.1.5/patches/rexglue-0.10.0/d3d12-gpu-and-ui-optimizations.patch). The two flags restored the opening image in a forced-RTV A/B test on Arc B580. Follow-up testing in the optional 60 FPS mode loaded and rendered the Wana Mu’bi Fortress checkpoint at native 720p. The affected NVIDIA/AMD setups still need validation.
 - **Resolution and window options:** decorated window/fullscreen, Original/FXAA and selectable draw scaling. 1x is the 720p base; 2x/1440p remains experimental, with an unscaled-resolve caveat. Internal 1080p is unsupported and 4K is unvalidated. Window/output resolution is a separate setting.
+- **Temporal upscaling:** experimental AMD FSR 3.1 and Intel XeSS-SR in both editions at 1080p or 1440p output. Selecting an upscaler uses 720p internal rendering and RTV Compatibility, with a live switch in F11. Some cutscenes, menus and incomplete scene inputs temporarily use the regular presentation path. Hardware coverage is currently centered on the owner's Intel Arc B580.
 - **Controller and keyboard/mouse input:** an 8BitDo controller was play-tested; mappings and validation status are below. Xbox glyphs remain in-game.
 - **Local diagnostics:** FPS/frametime CSV recording, a window-title FPS counter and bounded diagnostic export. Extra hardware details are opt-in; nothing uploads automatically.
 - **ISO import, save support and music recovery:** supported-revision checks, portable saves and the existing menu/battle XMA recovery work.
@@ -93,21 +105,18 @@ Actions are contextual. **E and Shift both send B**: Shift provides a convenient
 
 ## Supported game data
 
-| Field | Tested input |
-| --- | --- |
-| Edition | European/PAL Xbox 360 |
-| Title ID / Media ID | `4E4D0816` / `67BD87EF` |
-| Executable version | `0.0.0.3` |
-| `default.xex` SHA-256 | `660CAE389F0A45100739F935472437D282B2568FCFC2C60FC5A9B2B7B48CE1EC` |
-| American/USA and Japanese editions | **Not tested** |
+| Edition | Title ID / Media ID | Executable version | `default.xex` SHA-256 |
+| --- | --- | --- | --- |
+| Europe / PAL | `4E4D0816` / `67BD87EF` | `0.0.0.3` | `660CAE389F0A45100739F935472437D282B2568FCFC2C60FC5A9B2B7B48CE1EC` |
+| North America / USA | `4E4D0816` / `76FDB642` | `0.0.0.2` | `291F89E26C83B48E0211AFDCB577A6AEBF4D2479DAC50055AD48C86856BA4C2C` |
 
 Other executable revisions and modified executables are rejected. Compressed archives, PS3 discs, split images and DLC containers are unsupported inputs. See [ISO_IMPORT.md](ISO_IMPORT.md).
 
 ## Saves, cache and updating
 
-Saves belong to **this extracted copy**, under `private/runtime/user`. **Back up that folder before updating, moving or deleting the app.** Extract updates separately and keep the previous copy until your save loads correctly. This portable Alpha has no installer/uninstaller or automatic save migration.
+Saves belong to **this extracted copy**. PAL uses `private/runtime/user` and USA uses `private/runtime/usa/user`. **Back up the appropriate folders before updating, moving or deleting the app.** Extract updates separately and keep the previous copy until your save loads correctly. Cross-edition save compatibility is unverified.
 
-Caches are reused under `private/runtime/cache`, separated by Default/ROV, Debug/Release and scale. Original and 60 FPS share the cache within the same rendering configuration. First visits can compile shaders and stutter. Changing rendering path does not move saves. A private USB test kit containing an ISO, data or saves is not a redistributable release.
+Caches are reused under each edition's runtime directory, separated by rendering path, Debug/Release and scale. Original and 60 FPS share the cache within the same rendering configuration. First visits can compile shaders and stutter. Changing rendering path does not move saves. A private USB test kit containing an ISO, data or saves is not a redistributable release.
 
 ## Known issues
 
